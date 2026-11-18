@@ -42,3 +42,7 @@ next-env.d.ts
 
 # local embedded database
 /.data/
+
+# end-to-end test output
+/e2e/.results/
+/playwright-report/
