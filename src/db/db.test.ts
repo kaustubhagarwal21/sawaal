@@ -1,17 +1,8 @@
-import { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/pglite";
-import { migrate } from "drizzle-orm/pglite/migrator";
 import { describe, expect, it } from "vitest";
 
+import { createTestDb } from "../../test/test-db";
 import * as schema from "./schema";
-
-/** Fresh in-memory Postgres per call, migrated to the current schema. */
-export async function createTestDb() {
-  const db = drizzle(new PGlite(), { schema });
-  await migrate(db, { migrationsFolder: "drizzle" });
-  return db;
-}
 
 describe("database", () => {
   it("applies migrations to an empty in-memory Postgres and round-trips a row", async () => {
