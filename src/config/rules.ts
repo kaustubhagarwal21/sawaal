@@ -1,0 +1,154 @@
+/**
+ * Every number that shapes how the product behaves, in one place.
+ *
+ * The interface reads these values instead of repeating them, so the rules a
+ * member is shown are always the rules the server enforces. Each value is a
+ * starting hypothesis, not a proven optimum; the comment says why it was chosen.
+ */
+
+// ---------------------------------------------------------------- questions
+
+/** A question stops taking answers at this many. Eight is a short read (a few minutes) and enough to choose from. */
+export const ANSWERS_PER_QUESTION = 8;
+
+/** A question stops taking answers after this many days even if it is not full. */
+export const QUESTION_OPEN_DAYS = 7;
+
+/** Custom questions: long enough to be a real question, short enough to read at a glance. */
+export const QUESTION_MIN_CHARS = 20;
+export const QUESTION_MAX_CHARS = 200;
+
+/**
+ * For its first hours a question is offered only to this many eligible
+ * answerers, chosen as those whose answers have been read least recently.
+ * This is how "equal turns" is enforced: the fastest typists cannot take
+ * every place.
+ */
+export const FAIR_DRAW_SIZE = 16;
+export const FAIR_DRAW_HOURS = 24;
+
+/** How far back "read least" looks when making the fair draw. */
+export const FAIR_DRAW_LOOKBACK_DAYS = 28;
+
+// ------------------------------------------------------------------ answers
+
+/** Long enough to say something, short enough that eight can be read in one sitting. */
+export const ANSWER_MIN_CHARS = 40;
+export const ANSWER_MAX_CHARS = 400;
+
+/** If an answer has not been decided on by then, its writer gets the slot back. */
+export const UNREAD_RETURN_DAYS = 7;
+
+/** A kept answer can still lead to an introduction for this long. */
+export const KEEP_DAYS = 14;
+
+/** She may ask one follow-up on a kept answer, while still unseen. */
+export const FOLLOWUP_MAX_CHARS = 140;
+export const FOLLOWUP_REPLY_HOURS = 72;
+
+// ---------------------------------------------------------- weekly allowance
+
+/**
+ * Every answerer in a city gets the same number of answers a week. The number
+ * comes from how many questions were asked in the last seven days, so it can
+ * never promise more reading than actually exists.
+ */
+export const ALLOWANCE_MIN = 1;
+export const ALLOWANCE_MAX = 3;
+/** Used only while a city has no history to compute from. */
+export const ALLOWANCE_DEFAULT = 2;
+
+/** The rolling window used for "this week". */
+export const WEEK_DAYS = 7;
+
+// ------------------------------------------------------------ introductions
+
+/** One question can lead to at most this many introductions, so no one collects people. */
+export const MAX_INTRODUCTIONS_PER_QUESTION = 2;
+
+export const OPENING_LINE_MAX_CHARS = 200;
+
+/**
+ * The only clock in the product runs on the answerer: once someone has
+ * introduced herself he must say yes or step back within this time.
+ * The asker is never timed.
+ */
+export const RESPONSE_WINDOW_HOURS = 72;
+
+/** Letting an introduction lapse without a word costs a week of answering. */
+export const NO_RESPONSE_LOCKOUT_DAYS = 7;
+
+export const MESSAGE_MAX_CHARS = 1000;
+
+/** The "meeting safely" card appears once a conversation has this many messages. */
+export const SAFETY_CARD_AFTER_MESSAGES = 6;
+
+// -------------------------------------------------------------------- money
+
+/**
+ * The one charge in the product: paid by an answerer when he says yes to an
+ * introduction from someone whose profile he has already seen. Less than a
+ * cappuccino in Bengaluru. A pilot would test 99, 149 and 249.
+ */
+export const INTRODUCTION_FEE_INR = 149;
+
+/** Nobody pays before the product has worked for them once. */
+export const FIRST_INTRODUCTION_FREE = true;
+
+/** One no-questions-asked free introduction a year. */
+export const WAIVERS_PER_YEAR = 1;
+
+/** The fee goes back to its source if she never replies after his yes. */
+export const REFUND_IF_SILENT_DAYS = 7;
+
+/** It also goes back if she withdraws within this many hours of his yes. */
+export const REFUND_IF_WITHDRAWN_HOURS = 24;
+
+// ------------------------------------------------------- roles and the city
+
+/**
+ * In a pool where one side outnumbers the other by more than this, the
+ * scarcer side asks and the other side answers. Inside the band everyone may
+ * do both. Roles therefore follow the numbers, never gender itself.
+ */
+export const ROLE_RATIO_THRESHOLD = 1.5;
+
+/** A city opens when this many askers have verified. Below that the allowance would be too thin to be worth anyone's time. */
+export const CITY_OPENS_AT_ASKERS = 60;
+
+/** If a city has not reached the number above by this day of a pilot, close it and say so. */
+export const CITY_STOP_DAY = 45;
+
+// ------------------------------------------------------------ people and text
+
+export const MIN_AGE = 18;
+
+/** An answerer sees an age band, never an exact age, before an introduction. */
+export const AGE_BAND_YEARS = 4;
+
+/** Default "who may answer" range, relative to the asker's own age. */
+export const DEFAULT_AGE_RANGE_BELOW = 1;
+export const DEFAULT_AGE_RANGE_ABOVE = 6;
+
+export const ABOUT_MAX_CHARS = 160;
+
+// ------------------------------------------------------------------ readout
+
+/** A tag reaches its subject only once this many different readers have used tags on his answers, so no single reader can be identified. */
+export const TAG_SUPPRESSION_MIN = 5;
+
+/** Periods the Readout and the Board report on, in days. */
+export const REPORT_PERIODS_DAYS = [7, 28] as const;
+
+// --------------------------------------------------------------------- demo
+
+/** "Let an evening pass" moves the demo clock forward by this much. */
+export const DEMO_STEP_HOURS = 12;
+
+// --------------------------------------------------- statutory response times
+
+/** Hours allowed to act on a complaint about an intimate image or impersonation. */
+export const TAKEDOWN_HOURS = 2;
+
+/** Days allowed to close any grievance. */
+export const GRIEVANCE_DAYS = 7;
