@@ -1,0 +1,687 @@
+import "server-only";
+
+import { and, asc, desc, eq, inArray, lt, or } from "drizzle-orm";
+
+import type { FeeBasis, IntroductionStatus } from "@/config/options";
+import {
+  KEEP_DAYS,
+  MAX_INTRODUCTIONS_PER_QUESTION,
+  NO_RESPONSE_LOCKOUT_DAYS,
+  OPENING_LINE_MAX_CHARS,
+  REFUND_IF_WITHDRAWN_HOURS,
+  RESPONSE_WINDOW_HOURS,
+} from "@/config/rules";
+import type { Db } from "@/db";
+import { answers, introductions, members, messages, questions, users } from "@/db/schema";
+import { findContactDetails, tidy } from "@/lib/text-checks";
+import { addDays, addHours, hoursBetween } from "@/lib/time";
+
+import { avoidEachOther } from "./avoid";
+import { findMember, isActive } from "./facts";
+import { notify, recordEvent } from "./notices";
+import { chargeIntroductionFee, feeFor, type Fee, type PaymentSimulation } from "./payments";
+import { firstNameOf } from "./profiles";
+import { refundIntroductionFee } from "./refunds";
+import { fail, type Result } from "./result";
+import { isBlockedEitherWay, profileAccess } from "./visibility";
+
+/**
+ * Introductions: the step at which two people stop being anonymous.
+ *
+ * She reads the answers to her question and introduces herself to the writer
+ * of at most two. Until that moment he knows nothing about her. From it, he
+ * can see a little of her and has a fixed time to say yes or step back. She
+ * can take the introduction back whenever she likes.
+ *
+ * A note on notices. A notice stands in for an email, and an email cannot be
+ * taken back when an introduction ends. So no notice below names the other
+ * person or quotes anything they wrote: it says what happened and points to
+ * the page that shows the rest for as long as the reader is allowed to see it.
+ */
+
+/** Used when she sends an introduction without writing anything of her own. */
+export const DEFAULT_OPENING_LINE = "I liked your answer.";
+
+/** The longest note either person may leave when ending an introduction. */
+export const END_REASON_MAX_CHARS = 200;
+
+/** The moment by which he must have said yes or stepped back. */
+export function respondByFor(createdAt: Date): Date {
+  return addHours(createdAt, RESPONSE_WINDOW_HOURS);
+}
+
+async function findIntroduction(db: Db, introductionId: string) {
+  const rows = await db.select().from(introductions).where(eq(introductions.id, introductionId)).limit(1);
+  return rows[0] ?? null;
+}
+
+/** A reason for ending is optional, but if given it must be short. */
+function checkEndReason(raw: string): { ok: true; text: string | null } | { ok: false } {
+  const text = tidy(raw);
+  if (text.length > END_REASON_MAX_CHARS) return { ok: false };
+  return { ok: true, text: text === "" ? null : text };
+}
+
+const END_REASON_TOO_LONG = `A reason can be at most ${END_REASON_MAX_CHARS} characters.`;
+
+// ============================================================ she introduces
+
+export type IntroduceError =
+  | "not_yours"
+  | "already_decided"
+  | "keep_expired"
+  | "timed_out"
+  | "not_allowed"
+  | "blocked"
+  | "bad_text"
+  | "too_many";
+
+/**
+ * She introduces herself to the writer of one answer to her own question.
+ * This is the only act in the product that makes an asker visible to anyone.
+ */
+export async function introduce(
+  db: Db,
+  askerId: string,
+  answerId: string,
+  openingLine: string,
+  now: Date,
+): Promise<Result<{ introductionId: string }, IntroduceError>> {
+  const found = await db
+    .select({
+      questionId: answers.questionId,
+      answererId: answers.answererId,
+      decision: answers.decision,
+      decidedAt: answers.decidedAt,
+      readAt: answers.readAt,
+      slotReturnedAt: answers.slotReturnedAt,
+      askerId: questions.askerId,
+    })
+    .from(answers)
+    .innerJoin(questions, eq(questions.id, answers.questionId))
+    .where(eq(answers.id, answerId))
+    .limit(1);
+  const answer = found[0];
+  if (!answer || answer.askerId !== askerId) {
+    return fail("not_yours", "That answer was not written to a question of yours.");
+  }
+
+  if (answer.decision === "introduce" || answer.decision === "pass") {
+    return fail("already_decided", "You have already decided on this answer.");
+  }
+  if (answer.decision === "keep" && (answer.decidedAt === null || addDays(answer.decidedAt, KEEP_DAYS) <= now)) {
+    return fail(
+      "keep_expired",
+      `A kept answer can lead to an introduction for ${KEEP_DAYS} days, and that time has passed.`,
+    );
+  }
+  if (answer.slotReturnedAt !== null) {
+    return fail(
+      "timed_out",
+      "This answer was not read in time and its writer has moved on, so it can no longer lead to an introduction.",
+    );
+  }
+
+  // He will be asked to respond, and perhaps to pay, on the strength of who
+  // she says she is. So she must be a checked member in good standing, and
+  // her profile must be one that can actually be shown to him.
+  const asker = await findMember(db, askerId);
+  if (!isActive(asker) || asker.verification === "none" || asker.verifiedAt === null || asker.hiddenPendingReview) {
+    return fail("not_allowed", "Only active, verified members can introduce themselves.");
+  }
+
+  // One answer for every reason these two cannot meet (a block in either
+  // direction, an avoid list, or his account being paused or suspended), so
+  // that the refusal cannot be used to find out which of them it was.
+  const cannotMeet = fail("blocked", "An introduction to this person is not possible.");
+  const answerer = await findMember(db, answer.answererId);
+  if (!isActive(answerer) || answerer.hiddenPendingReview) return cannotMeet;
+  if (await isBlockedEitherWay(db, askerId, answer.answererId)) return cannotMeet;
+  const addresses = await db
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .where(inArray(users.id, [askerId, answer.answererId]));
+  const hers = addresses.find((row) => row.id === askerId);
+  const his = addresses.find((row) => row.id === answer.answererId);
+  if (!hers || !his || (await avoidEachOther(db, hers, his))) return cannotMeet;
+
+  const line = tidy(openingLine) || DEFAULT_OPENING_LINE;
+  if (line.length > OPENING_LINE_MAX_CHARS) {
+    return fail("bad_text", `An opening line can be at most ${OPENING_LINE_MAX_CHARS} characters.`);
+  }
+  // Contact details in the very first line would let the two skip the yes
+  // (and everything that protects them both) altogether.
+  if (findContactDetails(line).length > 0) {
+    return fail(
+      "bad_text",
+      "An opening line cannot include a phone number, email, payment id or link. You can share those once you are talking.",
+    );
+  }
+
+  const created = await db.transaction(async (tx) => {
+    // Locking the question makes two introductions sent at the same instant
+    // wait for each other, so the limit below cannot be slipped past.
+    await tx.select({ id: questions.id }).from(questions).where(eq(questions.id, answer.questionId)).for("update");
+
+    const existing = await tx
+      .select({ answerId: introductions.answerId })
+      .from(introductions)
+      .where(eq(introductions.questionId, answer.questionId));
+    if (existing.some((row) => row.answerId === answerId)) {
+      return fail("already_decided", "You have already introduced yourself to the writer of this answer.");
+    }
+    if (existing.length >= MAX_INTRODUCTIONS_PER_QUESTION) {
+      return fail(
+        "too_many",
+        `One question can lead to at most ${MAX_INTRODUCTIONS_PER_QUESTION} introductions, and this one already has.`,
+      );
+    }
+
+    const [introduction] = await tx
+      .insert(introductions)
+      .values({
+        answerId,
+        questionId: answer.questionId,
+        askerId,
+        answererId: answer.answererId,
+        openingLine: line,
+        status: "offered",
+        createdAt: now,
+      })
+      .returning({ id: introductions.id });
+
+    await tx
+      .update(answers)
+      .set({ decision: "introduce", decidedAt: now, readAt: answer.readAt ?? now })
+      .where(eq(answers.id, answerId));
+
+    // Her opening line is the first message of the conversation, so that he
+    // reads it in the same place he will reply.
+    await tx.insert(messages).values({ introductionId: introduction.id, senderId: askerId, body: line, createdAt: now });
+
+    return { ok: true as const, introductionId: introduction.id };
+  });
+  if (!created.ok) return created;
+
+  await notify(db, {
+    toUserId: answer.answererId,
+    subject: "Someone has introduced themselves to you",
+    body: `Someone who read your answer would like to meet you. You can now see a little of their profile. You have ${RESPONSE_WINDOW_HOURS} hours to say yes or step back.`,
+    link: "/introductions",
+    now,
+  });
+  await recordEvent(db, {
+    type: "introduced",
+    userId: askerId,
+    meta: { introductionId: created.introductionId, questionId: answer.questionId, answerId },
+    now,
+  });
+  return created;
+}
+
+// ================================================================ he responds
+
+export type RespondYesError = "not_yours" | "not_waiting" | "too_late" | "payment_failed";
+
+/**
+ * He says yes. This is the one moment in the product at which money can be
+ * due, and the conversation opens only if whatever is due has been settled.
+ */
+export async function respondYes(
+  db: Db,
+  answererId: string,
+  introductionId: string,
+  options: { useWaiver: boolean; simulatePayment: PaymentSimulation },
+  now: Date,
+): Promise<Result<{ feeBasis: FeeBasis; amountPaidInr: number }, RespondYesError>> {
+  const outcome = await db.transaction(async (tx) => {
+    // The row is locked so that two taps on "yes" cannot both pay, and so
+    // that his yes and her withdrawal cannot both go through at once.
+    const rows = await tx.select().from(introductions).where(eq(introductions.id, introductionId)).for("update");
+    const introduction = rows[0];
+    if (!introduction || introduction.answererId !== answererId) {
+      return fail("not_yours", "That introduction was not made to you.");
+    }
+    if (introduction.status !== "offered") {
+      return fail("not_waiting", "This introduction is no longer waiting for your response.");
+    }
+    if (now > respondByFor(introduction.createdAt)) {
+      return fail("too_late", `The ${RESPONSE_WINDOW_HOURS} hours to respond to this introduction have passed.`);
+    }
+    // If he can no longer see her at all (a block, or an account taken down
+    // since she wrote), he must not be able to pay for a conversation that
+    // cannot happen.
+    if ((await profileAccess(tx, answererId, introduction.askerId, now)) === "none") {
+      return fail("not_waiting", "This introduction is no longer available.");
+    }
+
+    const fee = await feeFor(tx, answererId, now);
+    let feeBasis: FeeBasis;
+    let amountPaidInr = 0;
+    if (fee.basis === "first_free") {
+      feeBasis = "first_free";
+    } else if (options.useWaiver && fee.waiverAvailable) {
+      feeBasis = "waiver";
+    } else {
+      const charge = await chargeIntroductionFee(tx, answererId, introductionId, options.simulatePayment, now);
+      // "Already paid" means the fee for this very introduction was taken a
+      // moment ago, so there is nothing more to collect.
+      if (!charge.ok && charge.error !== "already_paid") return fail("payment_failed", charge.message);
+      feeBasis = "paid";
+      amountPaidInr = fee.amountInr;
+    }
+
+    await tx
+      .update(introductions)
+      .set({ status: "open", respondedAt: now, feeBasis })
+      .where(eq(introductions.id, introductionId));
+    return { ok: true as const, feeBasis, amountPaidInr, askerId: introduction.askerId };
+  });
+  if (!outcome.ok) return outcome;
+
+  await notify(db, {
+    toUserId: outcome.askerId,
+    subject: "Your introduction was accepted",
+    body: "The person you introduced yourself to has said yes. The two of you can now talk.",
+    link: `/chat/${introductionId}`,
+    now,
+  });
+  await recordEvent(db, {
+    type: "said_yes",
+    userId: answererId,
+    meta: { introductionId, feeBasis: outcome.feeBasis },
+    now,
+  });
+  return { ok: true, feeBasis: outcome.feeBasis, amountPaidInr: outcome.amountPaidInr };
+}
+
+export type StepBackError = "not_yours" | "not_waiting" | "too_late";
+
+/**
+ * He steps back. There is no penalty of any kind: an honest no within the
+ * time is better for her than silence, and punishing it would teach people
+ * to stay silent.
+ */
+export async function stepBack(
+  db: Db,
+  answererId: string,
+  introductionId: string,
+  now: Date,
+): Promise<Result<object, StepBackError>> {
+  const introduction = await findIntroduction(db, introductionId);
+  if (!introduction || introduction.answererId !== answererId) {
+    return fail("not_yours", "That introduction was not made to you.");
+  }
+  const noLongerWaiting = fail("not_waiting", "This introduction is no longer waiting for your response.");
+  if (introduction.status !== "offered") return noLongerWaiting;
+  if (now > respondByFor(introduction.createdAt)) {
+    return fail("too_late", `The ${RESPONSE_WINDOW_HOURS} hours to respond to this introduction have passed.`);
+  }
+
+  // The status is checked again in the update itself, in case she withdrew
+  // in the moment between the check above and this line.
+  const changed = await db
+    .update(introductions)
+    .set({ status: "declined", respondedAt: now, endedAt: now, endedBy: answererId })
+    .where(and(eq(introductions.id, introductionId), eq(introductions.status, "offered")))
+    .returning({ id: introductions.id });
+  if (changed.length === 0) return noLongerWaiting;
+
+  await notify(db, {
+    toUserId: introduction.askerId,
+    subject: "Your introduction was not taken up",
+    body: "The person you introduced yourself to did not take up the introduction. They can no longer see your profile.",
+    link: "/introductions",
+    now,
+  });
+  return { ok: true };
+}
+
+// ============================================================ ending it later
+
+export type WithdrawError = "not_yours" | "already_ended" | "bad_text";
+
+/**
+ * She takes the introduction back, at any time and without having to say
+ * why. His view of her ends at once, because the visibility rule looks only
+ * at the status written here.
+ */
+export async function withdraw(
+  db: Db,
+  askerId: string,
+  introductionId: string,
+  reason: string,
+  now: Date,
+): Promise<Result<object, WithdrawError>> {
+  const introduction = await findIntroduction(db, introductionId);
+  if (!introduction || introduction.askerId !== askerId) {
+    return fail("not_yours", "That introduction is not one you made.");
+  }
+  const alreadyEnded = fail("already_ended", "This introduction has already ended.");
+  if (introduction.status !== "offered" && introduction.status !== "open") return alreadyEnded;
+  const endReason = checkEndReason(reason);
+  if (!endReason.ok) return fail("bad_text", END_REASON_TOO_LONG);
+
+  // If he paid and she changed her mind soon afterwards, he got nothing for
+  // his money, so it goes back. The two writes belong together: he must
+  // never be left with a withdrawn introduction and a fee still taken.
+  const refundDue =
+    introduction.status === "open" &&
+    introduction.feeBasis === "paid" &&
+    introduction.respondedAt !== null &&
+    hoursBetween(introduction.respondedAt, now) <= REFUND_IF_WITHDRAWN_HOURS;
+
+  const withdrawn = await db.transaction(async (tx) => {
+    const changed = await tx
+      .update(introductions)
+      .set({ status: "withdrawn", endedAt: now, endedBy: askerId, endReason: endReason.text })
+      .where(and(eq(introductions.id, introductionId), inArray(introductions.status, ["offered", "open"])))
+      .returning({ id: introductions.id });
+    if (changed.length === 0) return false;
+    if (refundDue) {
+      await refundIntroductionFee(
+        tx,
+        introductionId,
+        `The introduction was withdrawn within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
+        now,
+      );
+    }
+    return true;
+  });
+  if (!withdrawn) return alreadyEnded;
+
+  // Her reason, if she gave one, is for the people who run the service. He
+  // is told only that it happened, in words that blame nobody.
+  await notify(db, {
+    toUserId: introduction.answererId,
+    subject: "An introduction was withdrawn",
+    body: "The person who introduced themselves to you has withdrawn the introduction, as anyone here may at any time. You can no longer see their profile.",
+    link: "/introductions",
+    now,
+  });
+  return { ok: true };
+}
+
+export type CloseError = "not_yours" | "not_open" | "bad_text";
+
+/** Either of the two ends a conversation that had started. */
+export async function closeIntroduction(
+  db: Db,
+  userId: string,
+  introductionId: string,
+  reason: string,
+  now: Date,
+): Promise<Result<object, CloseError>> {
+  const introduction = await findIntroduction(db, introductionId);
+  if (!introduction || (introduction.askerId !== userId && introduction.answererId !== userId)) {
+    return fail("not_yours", "That conversation is not yours.");
+  }
+  const notOpen = fail("not_open", "Only a conversation that is open can be ended.");
+  if (introduction.status !== "open") return notOpen;
+  const endReason = checkEndReason(reason);
+  if (!endReason.ok) return fail("bad_text", END_REASON_TOO_LONG);
+
+  const changed = await db
+    .update(introductions)
+    .set({ status: "closed", endedAt: now, endedBy: userId, endReason: endReason.text })
+    .where(and(eq(introductions.id, introductionId), eq(introductions.status, "open")))
+    .returning({ id: introductions.id });
+  if (changed.length === 0) return notOpen;
+
+  const other = introduction.askerId === userId ? introduction.answererId : introduction.askerId;
+  await notify(db, {
+    toUserId: other,
+    subject: "A conversation has ended",
+    body: "The person you were talking to has ended the conversation. Neither of you can see the other's profile any longer.",
+    link: "/introductions",
+    now,
+  });
+  return { ok: true };
+}
+
+export type MarkMetError = "not_yours" | "not_open";
+
+/**
+ * Either of them says "we met". First meetings are the number this product
+ * exists to produce, so each side's word is kept separately and the event is
+ * counted once, the first time either says so.
+ */
+export async function markMet(
+  db: Db,
+  userId: string,
+  introductionId: string,
+  now: Date,
+): Promise<Result<object, MarkMetError>> {
+  const introduction = await findIntroduction(db, introductionId);
+  if (!introduction || (introduction.askerId !== userId && introduction.answererId !== userId)) {
+    return fail("not_yours", "That conversation is not yours.");
+  }
+  // Two people can only have met if they had first talked.
+  if (introduction.status !== "open" && introduction.status !== "closed") {
+    return fail("not_open", "You can say you met only after a conversation has started.");
+  }
+
+  const iAmAsker = introduction.askerId === userId;
+  const alreadySaid = iAmAsker ? introduction.metAskerAt !== null : introduction.metAnswererAt !== null;
+  if (alreadySaid) return { ok: true };
+
+  await db
+    .update(introductions)
+    .set(iAmAsker ? { metAskerAt: now } : { metAnswererAt: now })
+    .where(eq(introductions.id, introductionId));
+
+  if (introduction.metAskerAt === null && introduction.metAnswererAt === null) {
+    await recordEvent(db, { type: "met", userId, meta: { introductionId }, now });
+  }
+  return { ok: true };
+}
+
+// ======================================================== when he says nothing
+
+/**
+ * Ends every introduction he left unanswered past the time allowed.
+ *
+ * She took the one risk the product asks of her and was met with silence.
+ * His view of her ends, and he cannot write new answers for a while: the
+ * only penalty in the product, and it is for silence, never for saying no.
+ *
+ * Returns how many introductions lapsed. The demo clock calls this.
+ */
+export async function settleLapses(db: Db, now: Date): Promise<number> {
+  const overdue = await db
+    .select({ id: introductions.id, askerId: introductions.askerId, answererId: introductions.answererId })
+    .from(introductions)
+    .where(
+      and(eq(introductions.status, "offered"), lt(introductions.createdAt, addHours(now, -RESPONSE_WINDOW_HOURS))),
+    );
+
+  const lockedOutUntil = addDays(now, NO_RESPONSE_LOCKOUT_DAYS);
+  let lapsed = 0;
+  for (const introduction of overdue) {
+    const changed = await db.transaction(async (tx) => {
+      const updated = await tx
+        .update(introductions)
+        .set({ status: "lapsed", endedAt: now })
+        .where(and(eq(introductions.id, introduction.id), eq(introductions.status, "offered")))
+        .returning({ id: introductions.id });
+      if (updated.length === 0) return false;
+      await tx.update(members).set({ lockedOutUntil }).where(eq(members.userId, introduction.answererId));
+      return true;
+    });
+    if (!changed) continue;
+    lapsed += 1;
+
+    await notify(db, {
+      toUserId: introduction.askerId,
+      subject: "Your introduction was not answered",
+      body: `The person you introduced yourself to did not respond within ${RESPONSE_WINDOW_HOURS} hours. They can no longer see your profile.`,
+      link: "/introductions",
+      now,
+    });
+    await notify(db, {
+      toUserId: introduction.answererId,
+      subject: "An introduction lapsed",
+      body: `Someone introduced themselves to you and had no response within ${RESPONSE_WINDOW_HOURS} hours, so the introduction has ended. Because they were left waiting, you cannot write new answers for ${NO_RESPONSE_LOCKOUT_DAYS} days. Stepping back in time carries no penalty.`,
+      link: "/introductions",
+      now,
+    });
+  }
+  return lapsed;
+}
+
+// ============================================================ reading them
+
+/** One line of a member's list of introductions. */
+export type IntroductionSummary = {
+  id: string;
+  myRole: "asker" | "answerer";
+  status: IntroductionStatus;
+  /** For loading the other person's profile and photo. Null once the reader may no longer see them. */
+  otherId: string | null;
+  otherFirstName: string;
+  questionText: string;
+  answerText: string;
+  /** Null once an answerer is no longer allowed anything of hers. */
+  openingLine: string | null;
+  createdAt: Date;
+  /** For the answerer, while he still has to respond. */
+  respondBy: Date | null;
+  messageCount: number;
+  lastMessageAt: Date | null;
+  needsMyResponse: boolean;
+  metByMe: boolean;
+  metByOther: boolean;
+};
+
+export type IntroductionDetail = IntroductionSummary & {
+  /** What a yes would cost, for the answerer while he still has to respond. */
+  fee: Fee | null;
+};
+
+type SentMessage = { senderId: string; createdAt: Date };
+
+/**
+ * Whose move is it in an open conversation? A reply is a message sent after
+ * his yes. Until one exists his yes is the last word, so it is her turn (and
+ * the refund clock is running). After that, it is the turn of whoever did
+ * not write last.
+ */
+function isMyTurn(userId: string, myRole: "asker" | "answerer", respondedAt: Date | null, sent: SentMessage[]): boolean {
+  const replies = sent.filter((message) => respondedAt !== null && message.createdAt > respondedAt);
+  if (replies.length === 0) return myRole === "asker";
+  return replies[replies.length - 1].senderId !== userId;
+}
+
+async function summarise(
+  db: Db,
+  userId: string,
+  now: Date,
+  onlyIntroductionId?: string,
+): Promise<IntroductionSummary[]> {
+  const mine = or(eq(introductions.askerId, userId), eq(introductions.answererId, userId));
+  const rows = await db
+    .select({
+      id: introductions.id,
+      askerId: introductions.askerId,
+      answererId: introductions.answererId,
+      status: introductions.status,
+      openingLine: introductions.openingLine,
+      createdAt: introductions.createdAt,
+      respondedAt: introductions.respondedAt,
+      metAskerAt: introductions.metAskerAt,
+      metAnswererAt: introductions.metAnswererAt,
+      questionText: questions.text,
+      answerText: answers.text,
+    })
+    .from(introductions)
+    .innerJoin(questions, eq(questions.id, introductions.questionId))
+    .innerJoin(answers, eq(answers.id, introductions.answerId))
+    .where(onlyIntroductionId ? and(eq(introductions.id, onlyIntroductionId), mine) : mine)
+    .orderBy(desc(introductions.createdAt), desc(introductions.id));
+  if (rows.length === 0) return [];
+
+  const otherIdOf = (row: { askerId: string; answererId: string }) =>
+    row.askerId === userId ? row.answererId : row.askerId;
+
+  const names = await db
+    .select({ id: users.id, displayName: users.displayName })
+    .from(users)
+    .where(inArray(users.id, [...new Set(rows.map(otherIdOf))]));
+  const nameOf = new Map(names.map((row) => [row.id, firstNameOf(row.displayName)]));
+
+  // Only who wrote and when: the list never needs the words themselves.
+  const sent = await db
+    .select({ introductionId: messages.introductionId, senderId: messages.senderId, createdAt: messages.createdAt })
+    .from(messages)
+    .where(
+      inArray(
+        messages.introductionId,
+        rows.map((row) => row.id),
+      ),
+    )
+    .orderBy(asc(messages.id));
+
+  const summaries: IntroductionSummary[] = [];
+  for (const row of rows) {
+    const myRole = row.askerId === userId ? "asker" : "answerer";
+    const otherId = otherIdOf(row);
+    const live = row.status === "offered" || row.status === "open";
+
+    // She can always read her own history. He is shown her side only while
+    // the visibility rule lets him see her, or after a conversation that
+    // really took place was closed. After a withdrawal, a step back or a
+    // lapse he keeps her first name (he already knew it), the question he
+    // answered and his own answer, and nothing else of hers.
+    let herSideShown = true;
+    if (myRole === "answerer") {
+      herSideShown = live ? (await profileAccess(db, userId, otherId, now)) !== "none" : row.status === "closed";
+    }
+
+    const thread = herSideShown ? sent.filter((message) => message.introductionId === row.id) : [];
+    const respondBy = respondByFor(row.createdAt);
+    const iMet = myRole === "asker" ? row.metAskerAt : row.metAnswererAt;
+    const otherMet = myRole === "asker" ? row.metAnswererAt : row.metAskerAt;
+
+    let needsMyResponse = false;
+    if (herSideShown && row.status === "offered") needsMyResponse = myRole === "answerer" && now <= respondBy;
+    if (herSideShown && row.status === "open") needsMyResponse = isMyTurn(userId, myRole, row.respondedAt, thread);
+
+    summaries.push({
+      id: row.id,
+      myRole,
+      status: row.status,
+      otherId: herSideShown ? otherId : null,
+      otherFirstName: nameOf.get(otherId) ?? "",
+      questionText: row.questionText,
+      answerText: row.answerText,
+      openingLine: herSideShown ? row.openingLine : null,
+      createdAt: row.createdAt,
+      respondBy: myRole === "answerer" && row.status === "offered" ? respondBy : null,
+      messageCount: thread.length,
+      lastMessageAt: thread.length > 0 ? thread[thread.length - 1].createdAt : null,
+      needsMyResponse,
+      metByMe: iMet !== null,
+      metByOther: herSideShown && otherMet !== null,
+    });
+  }
+  return summaries;
+}
+
+/** Every introduction this member is part of, on either side, newest first. */
+export async function myIntroductions(db: Db, userId: string, now: Date): Promise<IntroductionSummary[]> {
+  return summarise(db, userId, now);
+}
+
+/** One introduction, for one of the two people in it. Null for anyone else. */
+export async function getIntroductionFor(
+  db: Db,
+  userId: string,
+  introductionId: string,
+  now: Date,
+): Promise<IntroductionDetail | null> {
+  const [summary] = await summarise(db, userId, now, introductionId);
+  if (!summary) return null;
+  // He is shown the price beside the yes button, before he presses it.
+  const awaitingHim = summary.myRole === "answerer" && summary.status === "offered";
+  return { ...summary, fee: awaitingHim ? await feeFor(db, userId, now) : null };
+}

@@ -1,0 +1,793 @@
+import { randomUUID } from "node:crypto";
+
+import { asc, eq } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+
+import {
+  INTRODUCTION_FEE_INR,
+  KEEP_DAYS,
+  MAX_INTRODUCTIONS_PER_QUESTION,
+  NO_RESPONSE_LOCKOUT_DAYS,
+  OPENING_LINE_MAX_CHARS,
+  REFUND_IF_WITHDRAWN_HOURS,
+  RESPONSE_WINDOW_HOURS,
+} from "@/config/rules";
+import type { Db } from "@/db";
+import { answers, blocks, events, introductions, members, messages, orders, outbox } from "@/db/schema";
+import { addDays, addHours } from "@/lib/time";
+
+import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
+import { createTestDb } from "../../test/test-db";
+import { addToAvoidList } from "./avoid";
+import { sendMessage } from "./chat";
+import {
+  DEFAULT_OPENING_LINE,
+  END_REASON_MAX_CHARS,
+  closeIntroduction,
+  getIntroductionFor,
+  introduce,
+  markMet,
+  myIntroductions,
+  respondYes,
+  settleLapses,
+  stepBack,
+  withdraw,
+} from "./introductions";
+
+const FREE_OR_PAID = { useWaiver: false, simulatePayment: "success" } as const;
+
+/** Ananya asks, Rohit answers. Nothing has been decided. */
+async function askedAndAnswered() {
+  const db = await createTestDb();
+  const ananya = await makeAsker(db, { name: "Ananya", email: "ananya@example.com" });
+  const rohit = await makeAnswerer(db, { name: "Rohit", email: "rohit@example.com" });
+  const question = await makeQuestion(db, ananya.id);
+  const answer = await makeAnswer(db, question.id, rohit.id);
+  return { db, ananya, rohit, question, answer };
+}
+
+/** The same, and she has introduced herself to him at NOW. */
+async function introduced(openingLine = "") {
+  const world = await askedAndAnswered();
+  const result = await introduce(world.db, world.ananya.id, world.answer.id, openingLine, NOW);
+  if (!result.ok) throw new Error(result.message);
+  return { ...world, introductionId: result.introductionId };
+}
+
+/** The same, and he has said yes at NOW (his first, so it cost nothing). */
+async function talking() {
+  const world = await introduced();
+  const yes = await respondYes(world.db, world.rohit.id, world.introductionId, FREE_OR_PAID, NOW);
+  if (!yes.ok) throw new Error(yes.message);
+  return world;
+}
+
+/** A different asker introduces herself to the same man. Returns the new introduction's id. */
+async function anotherIntroductionTo(db: Db, answererId: string, at: Date): Promise<{ id: string; askerId: string }> {
+  const asker = await makeAsker(db);
+  const question = await makeQuestion(db, asker.id);
+  const answer = await makeAnswer(db, question.id, answererId);
+  const result = await introduce(db, asker.id, answer.id, "", at);
+  if (!result.ok) throw new Error(result.message);
+  return { id: result.introductionId, askerId: asker.id };
+}
+
+async function introductionRow(db: Db, id: string) {
+  const [row] = await db.select().from(introductions).where(eq(introductions.id, id));
+  return row;
+}
+
+/** The notices one member has been sent, oldest first. */
+async function noticesTo(db: Db, userId: string) {
+  return db.select().from(outbox).where(eq(outbox.toUserId, userId)).orderBy(asc(outbox.id));
+}
+
+describe("introducing yourself", () => {
+  it("offers the introduction, decides the answer and starts the conversation with her line", async () => {
+    const { db, ananya, rohit, question, answer } = await askedAndAnswered();
+
+    const result = await introduce(db, ananya.id, answer.id, "  Your steel box made me   laugh. ", NOW);
+    if (!result.ok) throw new Error(result.message);
+
+    const row = await introductionRow(db, result.introductionId);
+    expect(row).toMatchObject({
+      answerId: answer.id,
+      questionId: question.id,
+      askerId: ananya.id,
+      answererId: rohit.id,
+      openingLine: "Your steel box made me laugh.",
+      status: "offered",
+      respondedAt: null,
+      feeBasis: null,
+    });
+    expect(row.createdAt.getTime()).toBe(NOW.getTime());
+
+    const [decided] = await db.select().from(answers).where(eq(answers.id, answer.id));
+    expect(decided.decision).toBe("introduce");
+    expect(decided.decidedAt?.getTime()).toBe(NOW.getTime());
+    expect(decided.readAt?.getTime()).toBe(NOW.getTime());
+
+    const thread = await db.select().from(messages);
+    expect(thread).toHaveLength(1);
+    expect(thread[0]).toMatchObject({ senderId: ananya.id, body: "Your steel box made me laugh." });
+    expect(thread[0].createdAt.getTime()).toBe(NOW.getTime());
+  });
+
+  it("tells him how long he has, without naming her, and counts the event", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+
+    const notices = await noticesTo(db, rohit.id);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body).toContain(`${RESPONSE_WINDOW_HOURS} hours`);
+    expect(notices[0].subject + notices[0].body).not.toContain("Ananya");
+    expect(notices[0].createdAt.getTime()).toBe(NOW.getTime());
+
+    const [event] = await db.select().from(events);
+    expect(event).toMatchObject({ type: "introduced", userId: ananya.id });
+    expect(event.meta).toMatchObject({ introductionId });
+  });
+
+  it("uses the ready-made line when she writes none", async () => {
+    const { db, introductionId } = await introduced("   ");
+    expect((await introductionRow(db, introductionId)).openingLine).toBe(DEFAULT_OPENING_LINE);
+  });
+
+  it("keeps the time the answer was first read, if she had already read it", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    const readEarlier = addDays(NOW, -2);
+    await db.update(answers).set({ decision: "keep", decidedAt: readEarlier, readAt: readEarlier }).where(eq(answers.id, answer.id));
+
+    expect((await introduce(db, ananya.id, answer.id, "", NOW)).ok).toBe(true);
+    const [decided] = await db.select().from(answers).where(eq(answers.id, answer.id));
+    expect(decided.readAt?.getTime()).toBe(readEarlier.getTime());
+    expect(decided.decidedAt?.getTime()).toBe(NOW.getTime());
+  });
+
+  it("refuses an answer that was not written to her own question", async () => {
+    const { db, answer } = await askedAndAnswered();
+    const meera = await makeAsker(db, { name: "Meera" });
+
+    expect(await introduce(db, meera.id, answer.id, "", NOW)).toMatchObject({ ok: false, error: "not_yours" });
+    expect(await introduce(db, meera.id, randomUUID(), "", NOW)).toMatchObject({ ok: false, error: "not_yours" });
+    expect(await db.select().from(introductions)).toEqual([]);
+  });
+
+  it("refuses an answer she has already passed on or already introduced herself for", async () => {
+    const { db, ananya, question, answer } = await askedAndAnswered();
+    const imran = await makeAnswerer(db);
+    const passed = await makeAnswer(db, question.id, imran.id, { decision: "pass", decidedAt: NOW, readAt: NOW });
+
+    expect(await introduce(db, ananya.id, passed.id, "", NOW)).toMatchObject({ error: "already_decided" });
+
+    expect((await introduce(db, ananya.id, answer.id, "", NOW)).ok).toBe(true);
+    expect(await introduce(db, ananya.id, answer.id, "", NOW)).toMatchObject({ error: "already_decided" });
+    expect(await db.select().from(introductions)).toHaveLength(1);
+  });
+
+  it(`lets a kept answer lead to an introduction for ${KEEP_DAYS} days and no longer`, async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await db.update(answers).set({ decision: "keep", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
+
+    expect(await introduce(db, ananya.id, answer.id, "", addDays(NOW, KEEP_DAYS))).toMatchObject({ error: "keep_expired" });
+    expect((await introduce(db, ananya.id, answer.id, "", addHours(addDays(NOW, KEEP_DAYS), -1))).ok).toBe(true);
+  });
+
+  it("refuses an answer that timed out unread", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+
+    expect(await introduce(db, ananya.id, answer.id, "", NOW)).toMatchObject({ error: "timed_out" });
+  });
+
+  it.each([
+    ["has not been verified", { verification: "none", verifiedAt: null }],
+    ["has paused her profile", { status: "paused" }],
+    ["has been suspended", { status: "suspended" }],
+    ["is hidden while a report is reviewed", { hiddenPendingReview: true }],
+  ] as const)("refuses an asker who %s", async (_, change) => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await db.update(members).set(change).where(eq(members.userId, ananya.id));
+
+    expect(await introduce(db, ananya.id, answer.id, "", NOW)).toMatchObject({ error: "not_allowed" });
+    expect(await db.select().from(introductions)).toEqual([]);
+  });
+
+  it("refuses when either has blocked the other", async () => {
+    const first = await askedAndAnswered();
+    await first.db.insert(blocks).values({ blockerId: first.ananya.id, blockedId: first.rohit.id, at: NOW });
+    expect(await introduce(first.db, first.ananya.id, first.answer.id, "", NOW)).toMatchObject({ error: "blocked" });
+
+    const second = await askedAndAnswered();
+    await second.db.insert(blocks).values({ blockerId: second.rohit.id, blockedId: second.ananya.id, at: NOW });
+    expect(await introduce(second.db, second.ananya.id, second.answer.id, "", NOW)).toMatchObject({ error: "blocked" });
+  });
+
+  it("refuses, in the same words, when he has put her on his avoid list or is no longer here", async () => {
+    const listed = await askedAndAnswered();
+    await addToAvoidList(listed.db, listed.rohit.id, ["ananya@example.com"], NOW);
+    const first = await introduce(listed.db, listed.ananya.id, listed.answer.id, "", NOW);
+
+    const gone = await askedAndAnswered();
+    await gone.db.update(members).set({ status: "suspended" }).where(eq(members.userId, gone.rohit.id));
+    const second = await introduce(gone.db, gone.ananya.id, gone.answer.id, "", NOW);
+
+    const blocked = await askedAndAnswered();
+    await blocked.db.insert(blocks).values({ blockerId: blocked.rohit.id, blockedId: blocked.ananya.id, at: NOW });
+    const third = await introduce(blocked.db, blocked.ananya.id, blocked.answer.id, "", NOW);
+
+    // She must not be able to tell which of the three it was.
+    expect(first).toMatchObject({ ok: false, error: "blocked" });
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+  });
+
+  it("refuses an opening line that is too long or carries contact details", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+
+    expect(await introduce(db, ananya.id, answer.id, "x".repeat(OPENING_LINE_MAX_CHARS + 1), NOW)).toMatchObject({
+      error: "bad_text",
+    });
+    expect(await introduce(db, ananya.id, answer.id, "Call me on 98765 43210", NOW)).toMatchObject({ error: "bad_text" });
+    expect(await introduce(db, ananya.id, answer.id, "I am on insta.com/ananya", NOW)).toMatchObject({ error: "bad_text" });
+    expect(await db.select().from(introductions)).toEqual([]);
+
+    expect((await introduce(db, ananya.id, answer.id, "x".repeat(OPENING_LINE_MAX_CHARS), NOW)).ok).toBe(true);
+  });
+
+  it(`allows at most ${MAX_INTRODUCTIONS_PER_QUESTION} introductions from one question`, async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const question = await makeQuestion(db, ananya.id);
+    const written = [];
+    for (let n = 0; n < MAX_INTRODUCTIONS_PER_QUESTION + 1; n += 1) {
+      const man = await makeAnswerer(db);
+      written.push(await makeAnswer(db, question.id, man.id));
+    }
+
+    for (const answer of written.slice(0, MAX_INTRODUCTIONS_PER_QUESTION)) {
+      expect((await introduce(db, ananya.id, answer.id, "", NOW)).ok).toBe(true);
+    }
+    const oneTooMany = written[MAX_INTRODUCTIONS_PER_QUESTION];
+    expect(await introduce(db, ananya.id, oneTooMany.id, "", NOW)).toMatchObject({ ok: false, error: "too_many" });
+
+    expect(await db.select().from(introductions)).toHaveLength(MAX_INTRODUCTIONS_PER_QUESTION);
+    // The answer she could not act on is left exactly as it was.
+    const [untouched] = await db.select().from(answers).where(eq(answers.id, oneTooMany.id));
+    expect(untouched.decision).toBeNull();
+  });
+
+  it("counts introductions that have since ended towards the limit", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const question = await makeQuestion(db, ananya.id);
+    for (let n = 0; n < MAX_INTRODUCTIONS_PER_QUESTION; n += 1) {
+      const man = await makeAnswerer(db);
+      const answer = await makeAnswer(db, question.id, man.id);
+      const made = await introduce(db, ananya.id, answer.id, "", NOW);
+      if (made.ok) await withdraw(db, ananya.id, made.introductionId, "", NOW);
+    }
+    const last = await makeAnswer(db, question.id, (await makeAnswerer(db)).id);
+
+    expect(await introduce(db, ananya.id, last.id, "", NOW)).toMatchObject({ error: "too_many" });
+  });
+});
+
+describe("saying yes", () => {
+  it("opens the conversation free of charge the first time, and tells her", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const at = addHours(NOW, 3);
+
+    expect(await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, at)).toEqual({
+      ok: true,
+      feeBasis: "first_free",
+      amountPaidInr: 0,
+    });
+
+    const row = await introductionRow(db, introductionId);
+    expect(row).toMatchObject({ status: "open", feeBasis: "first_free" });
+    expect(row.respondedAt?.getTime()).toBe(at.getTime());
+    expect(await db.select().from(orders)).toEqual([]);
+
+    const notices = await noticesTo(db, ananya.id);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body).toContain("said yes");
+    const said = (await db.select().from(events)).filter((event) => event.type === "said_yes");
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatchObject({ userId: rohit.id });
+  });
+
+  it("is free first, then paid, then waived once, then paid again", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    expect(await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW)).toMatchObject({ feeBasis: "first_free" });
+
+    const second = await anotherIntroductionTo(db, rohit.id, addDays(NOW, 1));
+    expect(await respondYes(db, rohit.id, second.id, FREE_OR_PAID, addDays(NOW, 1))).toEqual({
+      ok: true,
+      feeBasis: "paid",
+      amountPaidInr: INTRODUCTION_FEE_INR,
+    });
+    const paid = await db.select().from(orders);
+    expect(paid).toHaveLength(1);
+    expect(paid[0]).toMatchObject({ userId: rohit.id, introductionId: second.id, amountInr: INTRODUCTION_FEE_INR, status: "paid" });
+    expect((await db.select().from(events)).filter((event) => event.type === "fee_paid")).toHaveLength(1);
+
+    const third = await anotherIntroductionTo(db, rohit.id, addDays(NOW, 2));
+    expect(
+      await respondYes(db, rohit.id, third.id, { useWaiver: true, simulatePayment: "failure" }, addDays(NOW, 2)),
+    ).toEqual({ ok: true, feeBasis: "waiver", amountPaidInr: 0 });
+    expect(await db.select().from(orders)).toHaveLength(1);
+
+    // This year's waiver is used up, so asking for it again does not help.
+    const fourth = await anotherIntroductionTo(db, rohit.id, addDays(NOW, 3));
+    expect(
+      await respondYes(db, rohit.id, fourth.id, { useWaiver: true, simulatePayment: "success" }, addDays(NOW, 3)),
+    ).toMatchObject({ feeBasis: "paid", amountPaidInr: INTRODUCTION_FEE_INR });
+    expect(await db.select().from(orders)).toHaveLength(2);
+  });
+
+  it("leaves everything as it was when the payment fails, and he can try again", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    const second = await anotherIntroductionTo(db, rohit.id, addDays(NOW, 1));
+    const before = await introductionRow(db, second.id);
+    const eventsBefore = (await db.select().from(events)).length;
+
+    const failed = await respondYes(db, rohit.id, second.id, { useWaiver: false, simulatePayment: "failure" }, addDays(NOW, 1));
+    expect(failed).toMatchObject({ ok: false, error: "payment_failed" });
+
+    expect(await introductionRow(db, second.id)).toEqual(before);
+    expect(before).toMatchObject({ status: "offered", respondedAt: null, feeBasis: null });
+    expect(await db.select().from(orders)).toEqual([]);
+    expect(await db.select().from(events)).toHaveLength(eventsBefore);
+    expect(await noticesTo(db, second.askerId)).toEqual([]);
+
+    expect((await respondYes(db, rohit.id, second.id, FREE_OR_PAID, addDays(NOW, 1))).ok).toBe(true);
+    expect(await db.select().from(orders)).toHaveLength(1);
+  });
+
+  it("does not charge again for a fee already taken for this introduction", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await db.insert(orders).values({ userId: rohit.id, introductionId: second.id, amountInr: INTRODUCTION_FEE_INR, createdAt: NOW });
+
+    expect(await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW)).toMatchObject({ ok: true, feeBasis: "paid" });
+    expect(await db.select().from(orders)).toHaveLength(1);
+  });
+
+  it("can only be said by the man she introduced herself to", async () => {
+    const { db, ananya, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+
+    expect(await respondYes(db, imran.id, introductionId, FREE_OR_PAID, NOW)).toMatchObject({ error: "not_yours" });
+    expect(await respondYes(db, ananya.id, introductionId, FREE_OR_PAID, NOW)).toMatchObject({ error: "not_yours" });
+    expect(await respondYes(db, imran.id, randomUUID(), FREE_OR_PAID, NOW)).toMatchObject({ error: "not_yours" });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+  });
+
+  it("can only be said while the introduction is waiting for him", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    expect(await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW)).toMatchObject({ error: "not_waiting" });
+
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await withdraw(db, second.askerId, second.id, "", NOW);
+    expect(await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW)).toMatchObject({ error: "not_waiting" });
+    expect(await db.select().from(orders)).toEqual([]);
+    expect(await noticesTo(db, ananya.id)).toHaveLength(1);
+  });
+
+  it("cannot be paid for once she has blocked him", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await db.insert(blocks).values({ blockerId: second.askerId, blockedId: rohit.id, at: NOW });
+
+    expect(await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW)).toMatchObject({ error: "not_waiting" });
+    expect(await db.select().from(orders)).toEqual([]);
+  });
+
+  it(`is too late after ${RESPONSE_WINDOW_HOURS} hours`, async () => {
+    const { db, rohit, introductionId } = await introduced();
+
+    expect(
+      await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, addHours(NOW, RESPONSE_WINDOW_HOURS + 1)),
+    ).toMatchObject({ ok: false, error: "too_late" });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+
+    expect((await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, addHours(NOW, RESPONSE_WINDOW_HOURS))).ok).toBe(true);
+  });
+});
+
+describe("stepping back", () => {
+  it("declines the introduction, tells her in neutral words, and costs him nothing", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const at = addHours(NOW, 5);
+
+    expect(await stepBack(db, rohit.id, introductionId, at)).toEqual({ ok: true });
+
+    const row = await introductionRow(db, introductionId);
+    expect(row).toMatchObject({ status: "declined", endedBy: rohit.id, feeBasis: null });
+    expect(row.endedAt?.getTime()).toBe(at.getTime());
+
+    const notices = await noticesTo(db, ananya.id);
+    expect(notices).toHaveLength(1);
+    expect(notices[0].body).toBe(
+      "The person you introduced yourself to did not take up the introduction. They can no longer see your profile.",
+    );
+
+    // An honest no is never punished.
+    const [him] = await db.select().from(members).where(eq(members.userId, rohit.id));
+    expect(him.lockedOutUntil).toBeNull();
+    expect(await db.select().from(orders)).toEqual([]);
+  });
+
+  it("is refused to anyone else, once it is no longer waiting, and after the time has run out", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+
+    expect(await stepBack(db, imran.id, introductionId, NOW)).toMatchObject({ error: "not_yours" });
+    expect(await stepBack(db, ananya.id, introductionId, NOW)).toMatchObject({ error: "not_yours" });
+    expect(await stepBack(db, rohit.id, introductionId, addHours(NOW, RESPONSE_WINDOW_HOURS + 1))).toMatchObject({
+      error: "too_late",
+    });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    expect(await stepBack(db, rohit.id, introductionId, NOW)).toMatchObject({ error: "not_waiting" });
+    expect((await introductionRow(db, introductionId)).status).toBe("open");
+  });
+});
+
+describe("withdrawing", () => {
+  it("lets her take back an introduction he has not answered, and tells him without blame", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const at = addHours(NOW, 1);
+
+    expect(await withdraw(db, ananya.id, introductionId, " Changed my mind. ", at)).toEqual({ ok: true });
+
+    const row = await introductionRow(db, introductionId);
+    expect(row).toMatchObject({ status: "withdrawn", endedBy: ananya.id, endReason: "Changed my mind." });
+    expect(row.endedAt?.getTime()).toBe(at.getTime());
+
+    const notices = await noticesTo(db, rohit.id);
+    expect(notices).toHaveLength(2);
+    const text = notices[1].subject + notices[1].body;
+    expect(text).toContain("withdrawn");
+    // Her reason is not passed on, and neither is her name.
+    expect(text).not.toContain("Changed my mind");
+    expect(text).not.toContain("Ananya");
+  });
+
+  it("lets her take back an open introduction too, with no reason given", async () => {
+    const { db, ananya, introductionId } = await talking();
+
+    expect(await withdraw(db, ananya.id, introductionId, "", addDays(NOW, 9))).toEqual({ ok: true });
+    expect(await introductionRow(db, introductionId)).toMatchObject({ status: "withdrawn", endReason: null });
+  });
+
+  it(`returns his fee if she withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of his yes`, async () => {
+    const { db, rohit, introductionId } = await talking();
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+    const at = addHours(NOW, REFUND_IF_WITHDRAWN_HOURS);
+
+    expect((await withdraw(db, second.askerId, second.id, "", at)).ok).toBe(true);
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ introductionId: second.id, status: "refunded" });
+    expect(order.refundedAt?.getTime()).toBe(at.getTime());
+    expect(order.refundReason).toContain(`${REFUND_IF_WITHDRAWN_HOURS} hours`);
+    expect((await introductionRow(db, introductionId)).status).toBe("open");
+  });
+
+  it("keeps his fee if she withdraws later than that", async () => {
+    const { db, rohit } = await talking();
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+
+    expect((await withdraw(db, second.askerId, second.id, "", addHours(NOW, REFUND_IF_WITHDRAWN_HOURS + 1))).ok).toBe(true);
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
+  it("is hers alone to do, only once, and only with a short reason", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const meera = await makeAsker(db);
+
+    expect(await withdraw(db, rohit.id, introductionId, "", NOW)).toMatchObject({ error: "not_yours" });
+    expect(await withdraw(db, meera.id, introductionId, "", NOW)).toMatchObject({ error: "not_yours" });
+    expect(await withdraw(db, ananya.id, randomUUID(), "", NOW)).toMatchObject({ error: "not_yours" });
+    expect(await withdraw(db, ananya.id, introductionId, "x".repeat(END_REASON_MAX_CHARS + 1), NOW)).toMatchObject({
+      error: "bad_text",
+    });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+
+    expect((await withdraw(db, ananya.id, introductionId, "x".repeat(END_REASON_MAX_CHARS), NOW)).ok).toBe(true);
+    expect(await withdraw(db, ananya.id, introductionId, "", NOW)).toMatchObject({ error: "already_ended" });
+  });
+});
+
+describe("closing a conversation", () => {
+  it.each(["asker", "answerer"] as const)("can be done by the %s, and the other is told", async (who) => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    const closer = who === "asker" ? ananya : rohit;
+    const other = who === "asker" ? rohit : ananya;
+    const noticesBefore = (await noticesTo(db, other.id)).length;
+    const at = addDays(NOW, 3);
+
+    expect(await closeIntroduction(db, closer.id, introductionId, "We were not a match.", at)).toEqual({ ok: true });
+
+    const row = await introductionRow(db, introductionId);
+    expect(row).toMatchObject({ status: "closed", endedBy: closer.id, endReason: "We were not a match." });
+    expect(row.endedAt?.getTime()).toBe(at.getTime());
+    expect(await noticesTo(db, other.id)).toHaveLength(noticesBefore + 1);
+  });
+
+  it("is refused to outsiders, before the conversation is open, and with a long reason", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+
+    expect(await closeIntroduction(db, imran.id, introductionId, "", NOW)).toMatchObject({ error: "not_yours" });
+    expect(await closeIntroduction(db, rohit.id, introductionId, "", NOW)).toMatchObject({ error: "not_open" });
+
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    expect(await closeIntroduction(db, ananya.id, introductionId, "x".repeat(END_REASON_MAX_CHARS + 1), NOW)).toMatchObject({
+      error: "bad_text",
+    });
+    expect((await introductionRow(db, introductionId)).status).toBe("open");
+
+    expect((await closeIntroduction(db, ananya.id, introductionId, "", NOW)).ok).toBe(true);
+    expect(await closeIntroduction(db, rohit.id, introductionId, "", NOW)).toMatchObject({ error: "not_open" });
+  });
+});
+
+describe("saying that you met", () => {
+  it("records each side's word separately and counts the meeting once", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    const first = addDays(NOW, 6);
+    const second = addDays(NOW, 7);
+
+    expect(await markMet(db, rohit.id, introductionId, first)).toEqual({ ok: true });
+    let row = await introductionRow(db, introductionId);
+    expect(row.metAnswererAt?.getTime()).toBe(first.getTime());
+    expect(row.metAskerAt).toBeNull();
+
+    expect(await markMet(db, ananya.id, introductionId, second)).toEqual({ ok: true });
+    // Saying it twice changes nothing.
+    expect(await markMet(db, rohit.id, introductionId, second)).toEqual({ ok: true });
+    row = await introductionRow(db, introductionId);
+    expect(row.metAnswererAt?.getTime()).toBe(first.getTime());
+    expect(row.metAskerAt?.getTime()).toBe(second.getTime());
+
+    const met = (await db.select().from(events)).filter((event) => event.type === "met");
+    expect(met).toHaveLength(1);
+    expect(met[0]).toMatchObject({ userId: rohit.id });
+    expect(met[0].at.getTime()).toBe(first.getTime());
+  });
+
+  it("can still be said after the conversation was closed", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    await closeIntroduction(db, rohit.id, introductionId, "", NOW);
+
+    expect(await markMet(db, ananya.id, introductionId, NOW)).toEqual({ ok: true });
+  });
+
+  it("cannot be said by an outsider, or about people who never talked", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+
+    expect(await markMet(db, imran.id, introductionId, NOW)).toMatchObject({ error: "not_yours" });
+    expect(await markMet(db, rohit.id, introductionId, NOW)).toMatchObject({ error: "not_open" });
+
+    await stepBack(db, rohit.id, introductionId, NOW);
+    expect(await markMet(db, ananya.id, introductionId, NOW)).toMatchObject({ error: "not_open" });
+    expect((await db.select().from(events)).filter((event) => event.type === "met")).toEqual([]);
+  });
+});
+
+describe("letting an introduction lapse", () => {
+  it(`ends it after ${RESPONSE_WINDOW_HOURS} hours, locks him out for ${NO_RESPONSE_LOCKOUT_DAYS} days and tells them both`, async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const later = addHours(NOW, RESPONSE_WINDOW_HOURS + 1);
+
+    expect(await settleLapses(db, later)).toBe(1);
+
+    const row = await introductionRow(db, introductionId);
+    expect(row).toMatchObject({ status: "lapsed", respondedAt: null });
+    expect(row.endedAt?.getTime()).toBe(later.getTime());
+
+    const [him] = await db.select().from(members).where(eq(members.userId, rohit.id));
+    expect(him.lockedOutUntil?.getTime()).toBe(addDays(later, NO_RESPONSE_LOCKOUT_DAYS).getTime());
+    const [her] = await db.select().from(members).where(eq(members.userId, ananya.id));
+    expect(her.lockedOutUntil).toBeNull();
+
+    const toHer = await noticesTo(db, ananya.id);
+    expect(toHer).toHaveLength(1);
+    expect(toHer[0].body).toContain("can no longer see your profile");
+    const toHim = await noticesTo(db, rohit.id);
+    expect(toHim).toHaveLength(2);
+    expect(toHim[1].body).toContain(`${NO_RESPONSE_LOCKOUT_DAYS} days`);
+
+    // Already settled: the next run finds nothing.
+    expect(await settleLapses(db, addHours(later, 1))).toBe(0);
+  });
+
+  it("leaves alone an introduction that still has time, or that he answered", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    expect(await settleLapses(db, addHours(NOW, RESPONSE_WINDOW_HOURS))).toBe(0);
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, addHours(NOW, RESPONSE_WINDOW_HOURS));
+    expect(await settleLapses(db, addDays(NOW, 30))).toBe(0);
+    expect((await introductionRow(db, introductionId)).status).toBe("open");
+    const [him] = await db.select().from(members).where(eq(members.userId, rohit.id));
+    expect(him.lockedOutUntil).toBeNull();
+  });
+});
+
+describe("a member's list of introductions", () => {
+  it("shows each side its own view of an introduction that is waiting for him", async () => {
+    const { db, ananya, rohit, question, answer, introductionId } = await introduced("Your steel box made me laugh.");
+
+    const [his] = await myIntroductions(db, rohit.id, NOW);
+    expect(his).toEqual({
+      id: introductionId,
+      myRole: "answerer",
+      status: "offered",
+      otherId: ananya.id,
+      otherFirstName: "Ananya",
+      questionText: question.text,
+      answerText: answer.text,
+      openingLine: "Your steel box made me laugh.",
+      createdAt: NOW,
+      respondBy: addHours(NOW, RESPONSE_WINDOW_HOURS),
+      messageCount: 1,
+      lastMessageAt: NOW,
+      needsMyResponse: true,
+      metByMe: false,
+      metByOther: false,
+    });
+
+    const [hers] = await myIntroductions(db, ananya.id, NOW);
+    expect(hers).toMatchObject({
+      id: introductionId,
+      myRole: "asker",
+      status: "offered",
+      otherId: rohit.id,
+      otherFirstName: "Rohit",
+      respondBy: null,
+      needsMyResponse: false,
+    });
+  });
+
+  it("lists nothing to someone who is in none, and newest first to someone in several", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+    const newer = await anotherIntroductionTo(db, rohit.id, addHours(NOW, 2));
+
+    expect(await myIntroductions(db, imran.id, addHours(NOW, 2))).toEqual([]);
+    expect((await myIntroductions(db, rohit.id, addHours(NOW, 2))).map((item) => item.id)).toEqual([
+      newer.id,
+      introductionId,
+    ]);
+  });
+
+  it("says whose turn it is once they are talking", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    const turn = async (userId: string, at: Date) => (await myIntroductions(db, userId, at))[0].needsMyResponse;
+
+    // His yes is the last word until she writes.
+    expect(await turn(ananya.id, addHours(NOW, 1))).toBe(true);
+    expect(await turn(rohit.id, addHours(NOW, 1))).toBe(false);
+
+    await sendMessage(db, ananya.id, introductionId, { body: "Hello. Do you still keep the bills?" }, addHours(NOW, 2));
+    expect(await turn(ananya.id, addHours(NOW, 3))).toBe(false);
+    expect(await turn(rohit.id, addHours(NOW, 3))).toBe(true);
+
+    await sendMessage(db, rohit.id, introductionId, { body: "Every one of them." }, addHours(NOW, 4));
+    expect(await turn(ananya.id, addHours(NOW, 5))).toBe(true);
+    expect(await turn(rohit.id, addHours(NOW, 5))).toBe(false);
+
+    const [his] = await myIntroductions(db, rohit.id, addHours(NOW, 5));
+    expect(his).toMatchObject({ status: "open", messageCount: 3, respondBy: null });
+    expect(his.lastMessageAt?.getTime()).toBe(addHours(NOW, 4).getTime());
+  });
+
+  it("shows who has said they met", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    await markMet(db, rohit.id, introductionId, NOW);
+
+    expect((await myIntroductions(db, rohit.id, NOW))[0]).toMatchObject({ metByMe: true, metByOther: false });
+    expect((await myIntroductions(db, ananya.id, NOW))[0]).toMatchObject({ metByMe: false, metByOther: true });
+  });
+
+  it.each(["withdrawn", "declined", "lapsed"] as const)(
+    "leaves him only her first name once the introduction is %s",
+    async (ending) => {
+      const { db, ananya, rohit, question, answer, introductionId } = await introduced("Your steel box made me laugh.");
+      let at = NOW;
+      if (ending === "withdrawn") await withdraw(db, ananya.id, introductionId, "", at);
+      if (ending === "declined") await stepBack(db, rohit.id, introductionId, at);
+      if (ending === "lapsed") {
+        at = addHours(NOW, RESPONSE_WINDOW_HOURS + 1);
+        await settleLapses(db, at);
+      }
+
+      const [his] = await myIntroductions(db, rohit.id, at);
+      expect(his).toEqual({
+        id: introductionId,
+        myRole: "answerer",
+        status: ending,
+        otherId: null,
+        otherFirstName: "Ananya",
+        // The question he answered and his own answer were never hers to take back.
+        questionText: question.text,
+        answerText: answer.text,
+        openingLine: null,
+        createdAt: NOW,
+        respondBy: null,
+        messageCount: 0,
+        lastMessageAt: null,
+        needsMyResponse: false,
+        metByMe: false,
+        metByOther: false,
+      });
+
+      // She keeps her own history.
+      const [hers] = await myIntroductions(db, ananya.id, at);
+      expect(hers).toMatchObject({ status: ending, otherId: rohit.id, openingLine: "Your steel box made me laugh.", messageCount: 1 });
+    },
+  );
+
+  it("still shows him the conversation's outline after it was closed", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    await closeIntroduction(db, ananya.id, introductionId, "", addDays(NOW, 1));
+
+    const [his] = await myIntroductions(db, rohit.id, addDays(NOW, 2));
+    expect(his).toMatchObject({
+      status: "closed",
+      otherFirstName: "Ananya",
+      openingLine: DEFAULT_OPENING_LINE,
+      messageCount: 1,
+      needsMyResponse: false,
+    });
+  });
+
+  it("hides her side from him at once if she blocks him, even before the introduction is ended", async () => {
+    const { db, ananya, rohit } = await introduced("Your steel box made me laugh.");
+    await db.insert(blocks).values({ blockerId: ananya.id, blockedId: rohit.id, at: NOW });
+
+    const [his] = await myIntroductions(db, rohit.id, NOW);
+    expect(his).toMatchObject({ otherId: null, openingLine: null, messageCount: 0, needsMyResponse: false });
+  });
+});
+
+describe("one introduction in detail", () => {
+  it("shows him the price beside the yes while he has yet to respond", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+
+    const first = await getIntroductionFor(db, rohit.id, introductionId, NOW);
+    expect(first).toMatchObject({ id: introductionId, myRole: "answerer", otherFirstName: "Ananya", fee: { basis: "first_free" } });
+    // The price is his business, not hers.
+    expect((await getIntroductionFor(db, ananya.id, introductionId, NOW))?.fee).toBeNull();
+
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    expect((await getIntroductionFor(db, rohit.id, introductionId, NOW))?.fee).toBeNull();
+
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    expect((await getIntroductionFor(db, rohit.id, second.id, NOW))?.fee).toEqual({
+      basis: "paid",
+      amountInr: INTRODUCTION_FEE_INR,
+      waiverAvailable: true,
+    });
+  });
+
+  it("is null for anyone who is not one of the two", async () => {
+    const { db, introductionId } = await introduced();
+    const imran = await makeAnswerer(db);
+
+    expect(await getIntroductionFor(db, imran.id, introductionId, NOW)).toBeNull();
+    expect(await getIntroductionFor(db, imran.id, randomUUID(), NOW)).toBeNull();
+  });
+});

@@ -8,6 +8,12 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/*.test.ts"],
+    setupFiles: ["test/setup.ts"],
+    // Most tests start a real in-memory Postgres. That is heavier than a
+    // typical unit test, so allow more time and run fewer files at once.
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    maxWorkers: 4,
   },
   resolve: {
     alias: {
