@@ -1,0 +1,136 @@
+import "server-only";
+
+import { and, asc, count, eq, gt, isNotNull, isNull } from "drizzle-orm";
+
+import { WEEK_DAYS } from "@/config/rules";
+import type { Db } from "@/db";
+import { answers, members, questions } from "@/db/schema";
+import { cityCapacity, placesFree, weeklyAllowance } from "@/lib/allowance";
+import { addDays } from "@/lib/time";
+
+/**
+ * Places and the weekly allowance: how a city with far more answerers than
+ * askers still gives everyone a fair turn.
+ *
+ * The arithmetic lives in src/lib/allowance.ts. This file counts the rows.
+ */
+
+export type CityNumbers = {
+  city: string;
+  /** Active members who may ask. */
+  askers: number;
+  /** Questions opened in the last seven days. */
+  questionsThisWeek: number;
+  /** Room for answers this week: eight per question. */
+  capacity: number;
+  /** Answerers who have a place. */
+  admittedAnswerers: number;
+  /** Answerers still waiting for one. */
+  waitingAnswerers: number;
+  /** Answers each admitted answerer may write this week. */
+  allowance: number;
+};
+
+export async function cityNumbers(db: Db, city: string, now: Date): Promise<CityNumbers> {
+  const weekAgo = addDays(now, -WEEK_DAYS);
+  const active = and(eq(members.city, city), eq(members.status, "active"));
+
+  const [askers] = await db.select({ n: count() }).from(members).where(and(active, eq(members.canAsk, true)));
+  const [admitted] = await db
+    .select({ n: count() })
+    .from(members)
+    .where(and(active, eq(members.canAnswer, true), isNotNull(members.admittedAt)));
+  const [waiting] = await db
+    .select({ n: count() })
+    .from(members)
+    .where(and(active, eq(members.canAnswer, true), isNull(members.admittedAt)));
+  const [asked] = await db
+    .select({ n: count() })
+    .from(questions)
+    .where(and(eq(questions.city, city), gt(questions.openedAt, weekAgo)));
+
+  const capacity = cityCapacity(asked.n);
+  return {
+    city,
+    askers: askers.n,
+    questionsThisWeek: asked.n,
+    capacity,
+    admittedAnswerers: admitted.n,
+    waitingAnswerers: waiting.n,
+    allowance: weeklyAllowance(capacity, admitted.n),
+  };
+}
+
+/**
+ * How many of this week's answers a member has used. An answer counts from
+ * the moment it is written until its slot is returned (which happens when
+ * the asker did not get to it in time).
+ */
+export async function answersUsedThisWeek(db: Db, memberId: string, now: Date): Promise<number> {
+  const weekAgo = addDays(now, -WEEK_DAYS);
+  const [used] = await db
+    .select({ n: count() })
+    .from(answers)
+    .where(and(eq(answers.answererId, memberId), gt(answers.createdAt, weekAgo), isNull(answers.slotReturnedAt)));
+  return used.n;
+}
+
+export async function answersLeftThisWeek(db: Db, memberId: string, city: string, now: Date): Promise<number> {
+  const numbers = await cityNumbers(db, city, now);
+  return Math.max(0, numbers.allowance - (await answersUsedThisWeek(db, memberId, now)));
+}
+
+/**
+ * Admits waiting answerers, in the order they joined, for as long as the city
+ * has room. Called whenever room may have appeared (a question was asked) and
+ * by the demo clock. Returns the ids of those admitted.
+ */
+export async function admitWaiting(db: Db, city: string, now: Date): Promise<string[]> {
+  const numbers = await cityNumbers(db, city, now);
+  const free = placesFree(numbers.capacity, numbers.admittedAnswerers);
+  if (free === 0) return [];
+
+  const next = await db
+    .select({ userId: members.userId })
+    .from(members)
+    .where(
+      and(
+        eq(members.city, city),
+        eq(members.status, "active"),
+        eq(members.canAnswer, true),
+        isNull(members.admittedAt),
+      ),
+    )
+    .orderBy(asc(members.createdAt), asc(members.userId))
+    .limit(free);
+
+  for (const row of next) {
+    await db.update(members).set({ admittedAt: now }).where(eq(members.userId, row.userId));
+  }
+  return next.map((row) => row.userId);
+}
+
+/**
+ * Where a waiting answerer stands: 1 means next. Null if they already have a
+ * place or are not an answerer.
+ */
+export async function waitingPosition(db: Db, memberId: string): Promise<number | null> {
+  const rows = await db.select().from(members).where(eq(members.userId, memberId)).limit(1);
+  const me = rows[0];
+  if (!me || !me.canAnswer || me.admittedAt !== null || me.status !== "active") return null;
+
+  const queue = await db
+    .select({ userId: members.userId })
+    .from(members)
+    .where(
+      and(
+        eq(members.city, me.city),
+        eq(members.status, "active"),
+        eq(members.canAnswer, true),
+        isNull(members.admittedAt),
+      ),
+    )
+    .orderBy(asc(members.createdAt), asc(members.userId));
+  const index = queue.findIndex((row) => row.userId === memberId);
+  return index === -1 ? null : index + 1;
+}
