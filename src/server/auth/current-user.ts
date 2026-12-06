@@ -1,5 +1,6 @@
 import "server-only";
 
+import { io } from "next/cache";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
@@ -18,8 +19,15 @@ const SESSION_COOKIE = "sid";
  *
  * Reading a cookie makes the caller request-time code, so in a page this must
  * be called from a component rendered inside <Suspense>.
+ *
+ * It answers only a real request. When a link is prefetched, Next.js may
+ * prerender the page with the visitor's cookies; the session check would then
+ * compare the session's expiry with the clock, which a prerender may not do.
+ * `io()` stops that prerender here, so the prefetched page carries its
+ * skeleton and nothing of the member's, and the rest is read on arrival.
  */
 export const getCurrentUser = cache(async (): Promise<SessionUser | null> => {
+  await io();
   const token = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!token) return null;
   const db = await getDb();

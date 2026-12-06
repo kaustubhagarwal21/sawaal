@@ -8,6 +8,7 @@ import {
   FAIR_DRAW_HOURS,
   FAIR_DRAW_LOOKBACK_DAYS,
   FAIR_DRAW_SIZE,
+  KEEP_DAYS,
   MAX_INTRODUCTIONS_PER_QUESTION,
   MIN_AGE,
   QUESTION_MIN_CHARS,
@@ -521,7 +522,8 @@ describe("reading her question", () => {
     const blocked = await makeAnswer(db, question.id, sameer.id);
     await db.insert(blocks).values({ blockerId: sameer.id, blockedId: ananya.id, at: NOW });
 
-    const view = await getQuestionForAsker(db, ananya.id, question.id, NOW);
+    // A pass leaves his profile open to her for as long as a keep would, so look once that time is up.
+    const view = await getQuestionForAsker(db, ananya.id, question.id, addDays(NOW, KEEP_DAYS));
     const byId = new Map(view!.answers.map((answer) => [answer.answerId, answer]));
 
     for (const answer of [passed, timedOut, blocked]) {

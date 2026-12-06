@@ -1,6 +1,7 @@
 import "server-only";
 
 import { eq } from "drizzle-orm";
+import { io } from "next/cache";
 
 import type { Db } from "@/db";
 import { appMeta } from "@/db/schema";
@@ -28,8 +29,12 @@ export async function clockOffsetMinutes(db: Db): Promise<number> {
   return Number.isFinite(minutes) ? minutes : 0;
 }
 
-/** The current time as the app sees it. */
+/**
+ * The current time as the app sees it. It belongs to the request being
+ * answered, so `io()` keeps it out of any page Next.js prerenders.
+ */
 export async function appNow(db: Db): Promise<Date> {
+  await io();
   const offset = await clockOffsetMinutes(db);
   return new Date(Date.now() + offset * 60_000);
 }

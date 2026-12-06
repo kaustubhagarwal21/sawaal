@@ -6,6 +6,7 @@ import {
   FIRST_INTRODUCTION_FREE,
   INTRODUCTION_FEE_INR,
   REFUND_IF_SILENT_DAYS,
+  WAIVER_YEAR_DAYS,
   WAIVERS_PER_YEAR,
 } from "@/config/rules";
 import type { OrderStatus } from "@/config/options";
@@ -30,9 +31,6 @@ import { fail, type Result } from "./result";
  * profile he has already seen. His first is free, one a year can be waived,
  * and the fee goes back if no reply ever comes.
  */
-
-/** "A year" for the purpose of the yearly waiver. */
-const WAIVER_YEAR_DAYS = 365;
 
 export type Fee =
   | { basis: "first_free" }

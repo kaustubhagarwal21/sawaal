@@ -275,12 +275,25 @@ export type MyData = NonNullable<Awaited<ReturnType<typeof exportMyData>>>;
  *   - orders, because accounts of money received must survive;
  *   - reports about this person, which keep only a hash reference, so that
  *     deleting an account is not a way to escape a review.
+ *
+ * A demo persona is refused. Every visitor signs in to the same few personas,
+ * and the demo can put a persona's activity back but cannot bring back a
+ * deleted account, so one visitor would be taking it from everyone after them.
  */
 export async function deleteMyAccount(
   db: Db,
   userId: string,
   now: Date,
-): Promise<Result<{ deleted: true }, "not_found">> {
+): Promise<Result<{ deleted: true }, "not_found" | "demo_account">> {
+  const [account] = await db.select({ isDemo: users.isDemo }).from(users).where(eq(users.id, userId)).limit(1);
+  if (!account) return fail("not_found", "We could not find that account.");
+  if (account.isDemo) {
+    return fail(
+      "demo_account",
+      "This is a shared demo account, so it cannot be deleted. An account you create for yourself can be deleted at any time.",
+    );
+  }
+
   const removed = await db.transaction(async (tx) => {
     // The reference was written when each report was filed. Writing it again
     // here costs nothing and makes sure it is right before the id disappears.

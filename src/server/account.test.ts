@@ -359,6 +359,21 @@ describe("deleting my account", () => {
     await deleteMyAccount(db, rohit.id, NOW);
     expect(await deleteMyAccount(db, rohit.id, NOW)).toMatchObject({ ok: false, error: "not_found" });
   });
+
+  it("refuses a shared demo persona, says why, and leaves it exactly as it was", async () => {
+    const { db, rohit } = await rohitsHistory();
+    await db.update(users).set({ isDemo: true }).where(eq(users.id, rohit.id));
+    const before = await exportMyData(db, rohit.id, NOW);
+
+    const refused = await deleteMyAccount(db, rohit.id, NOW);
+
+    expect(refused).toMatchObject({ ok: false, error: "demo_account" });
+    expect(!refused.ok && refused.message).toBe(
+      "This is a shared demo account, so it cannot be deleted. An account you create for yourself can be deleted at any time.",
+    );
+    expect(await exportMyData(db, rohit.id, NOW)).toEqual(before);
+    expect(await db.select().from(events).where(eq(events.type, "account_deleted"))).toHaveLength(0);
+  });
 });
 
 describe("a member's notices", () => {

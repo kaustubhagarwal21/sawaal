@@ -4,6 +4,7 @@ import { and, asc, desc, eq, inArray, lt, or } from "drizzle-orm";
 
 import type { FeeBasis, IntroductionStatus } from "@/config/options";
 import {
+  END_REASON_MAX_CHARS,
   KEEP_DAYS,
   MAX_INTRODUCTIONS_PER_QUESTION,
   NO_RESPONSE_LOCKOUT_DAYS,
@@ -42,8 +43,8 @@ import { isBlockedEitherWay, profileAccess } from "./visibility";
 /** Used when she sends an introduction without writing anything of her own. */
 export const DEFAULT_OPENING_LINE = "I liked your answer.";
 
-/** The longest note either person may leave when ending an introduction. */
-export const END_REASON_MAX_CHARS = 200;
+/** The longest note either person may leave when ending an introduction; the value lives in the rules. */
+export { END_REASON_MAX_CHARS };
 
 /** The moment by which he must have said yes or stepped back. */
 export function respondByFor(createdAt: Date): Date {

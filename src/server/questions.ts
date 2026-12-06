@@ -15,6 +15,7 @@ import {
   FAIR_DRAW_SIZE,
   MAX_INTRODUCTIONS_PER_QUESTION,
   MIN_AGE,
+  OLDEST_AGE_IN_FILTER,
 } from "@/config/rules";
 import { findCard } from "@/content/question-cards";
 import type { Db } from "@/db";
@@ -40,12 +41,6 @@ import { profileAccess } from "./visibility";
  * given before she asks again, because each answer cost its writer one of
  * the few he gets in a week.
  */
-
-/**
- * The oldest age the "who may answer" range can reach. It only keeps a typing
- * slip from being stored as a filter; it is not a view on who should date whom.
- */
-const OLDEST_AGE_IN_FILTER = 70;
 
 // ----------------------------------------------------------- may she ask now
 

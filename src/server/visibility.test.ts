@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { KEEP_DAYS } from "@/config/rules";
+import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import { answers, blocks, introductions, members } from "@/db/schema";
 import { addDays } from "@/lib/time";
 
@@ -54,20 +54,17 @@ describe("answering a question", () => {
     expect(await profileAccess(db, meera.id, rohit.id, NOW)).toBe("none");
   });
 
-  it("ends her view when she passes", async () => {
-    const { db, ananya, rohit, answer } = await askedAndAnswered();
-    await db.update(answers).set({ decision: "pass", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
+  it.each(["keep", "pass"] as const)(
+    "keeps her view for a limited time once she has decided, the same after a %s",
+    async (decision) => {
+      const { db, ananya, rohit, answer } = await askedAndAnswered();
+      await db.update(answers).set({ decision, decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
 
-    expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("none");
-  });
-
-  it("keeps her view while she keeps the answer, but only for a limited time", async () => {
-    const { db, ananya, rohit, answer } = await askedAndAnswered();
-    await db.update(answers).set({ decision: "keep", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
-
-    expect(await profileAccess(db, ananya.id, rohit.id, addDays(NOW, KEEP_DAYS - 1))).toBe("full");
-    expect(await profileAccess(db, ananya.id, rohit.id, addDays(NOW, KEEP_DAYS + 1))).toBe("none");
-  });
+      expect(await profileAccess(db, ananya.id, rohit.id, addDays(NOW, KEEP_DAYS - 1))).toBe("full");
+      expect(await profileAccess(db, ananya.id, rohit.id, addDays(NOW, KEEP_DAYS))).toBe("none");
+      expect(await profileAccess(db, ananya.id, rohit.id, addDays(NOW, KEEP_DAYS + 1))).toBe("none");
+    },
+  );
 
   it("ends her view when the answer times out unread", async () => {
     const { db, ananya, rohit, answer } = await askedAndAnswered();
@@ -145,15 +142,74 @@ describe("the Seen-by list", () => {
     const list = await whoCanSeeMe(db, rohit.id, NOW);
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({
-      viewerId: ananya.id,
+      viewerId: null,
       viewerName: null,
       reason: "i_answered",
       access: "full",
       questionText: question.text,
+      introductionId: null,
       lastOpenedAt: null,
     });
+    // Undecided, the view lasts until the answer would go back to him unread.
+    expect(list[0].until?.getTime()).toBe(addDays(NOW, UNREAD_RETURN_DAYS).getTime());
     // She has introduced herself to no one, so nobody can see her.
     expect(await whoCanSeeMe(db, ananya.id, NOW)).toEqual([]);
+  });
+
+  it("carries no id and no name of an asker who has not introduced herself, even once she opened his profile", async () => {
+    const { db, ananya, rohit } = await askedAndAnswered();
+    await recordProfileView(db, ananya.id, rohit.id, NOW);
+
+    const list = await whoCanSeeMe(db, rohit.id, addDays(NOW, 1));
+    expect(list).toHaveLength(1);
+    expect(list[0].lastOpenedAt?.getTime()).toBe(NOW.getTime());
+    const sent = JSON.stringify(list);
+    expect(sent).not.toContain(ananya.id);
+    expect(sent).not.toContain("Ananya");
+    expect(list[0].key).not.toContain(ananya.id);
+  });
+
+  it("lists a passed answer exactly like a kept one, until the same horizon, and drops both after it", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya" });
+    const meera = await makeAsker(db, { name: "Meera" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    const kept = await makeAnswer(db, (await makeQuestion(db, ananya.id)).id, rohit.id);
+    const passed = await makeAnswer(db, (await makeQuestion(db, meera.id)).id, rohit.id);
+    const decidedAt = addDays(NOW, 1);
+    await db.update(answers).set({ decision: "keep", decidedAt, readAt: decidedAt }).where(eq(answers.id, kept.id));
+    await db.update(answers).set({ decision: "pass", decidedAt, readAt: decidedAt }).where(eq(answers.id, passed.id));
+
+    const before = await whoCanSeeMe(db, rohit.id, addDays(decidedAt, KEEP_DAYS - 1));
+    expect(before).toHaveLength(2);
+    // Everything but which answer and question the line is about.
+    const lineFor = (answerId: string) => {
+      const line = before.find((entry) => entry.answerId === answerId);
+      if (!line) throw new Error("the line should be listed");
+      return { ...line, key: "", answerId: "", questionText: "" };
+    };
+    expect(lineFor(passed.id)).toEqual(lineFor(kept.id));
+    expect(lineFor(passed.id).until?.getTime()).toBe(addDays(decidedAt, KEEP_DAYS).getTime());
+
+    expect(await whoCanSeeMe(db, rohit.id, addDays(decidedAt, KEEP_DAYS))).toEqual([]);
+  });
+
+  it("names someone who has introduced herself by her first name only, and only her", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya Rao" });
+    const rohit = await makeAnswerer(db, { name: "Rohit Verma" });
+    const answer = await makeAnswer(db, (await makeQuestion(db, ananya.id)).id, rohit.id);
+    const introduction = await makeIntroduction(db, answer, ananya.id);
+
+    const his = await whoCanSeeMe(db, rohit.id, NOW);
+    expect(his).toHaveLength(1);
+    expect(his[0]).toMatchObject({ viewerId: ananya.id, viewerName: "Ananya", introductionId: introduction.id, until: null });
+    expect(JSON.stringify(his)).not.toContain("Rao");
+
+    const hers = await whoCanSeeMe(db, ananya.id, NOW);
+    expect(hers[0]).toMatchObject({ viewerId: rohit.id, viewerName: "Rohit", until: null });
+    expect(JSON.stringify(hers)).not.toContain("Verma");
+    expect(new Set([...his, ...hers].map((entry) => entry.key)).size).toBe(2);
   });
 
   it("names each person she introduced herself to, and notes when they opened her profile", async () => {

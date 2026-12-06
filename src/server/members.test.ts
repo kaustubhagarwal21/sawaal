@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, onTestFinished, vi, type Mock } from "vitest";
 
-import { ABOUT_MAX_CHARS } from "@/config/rules";
+import { ABOUT_MAX_CHARS, EMPLOYER_MAX_CHARS, ROLE_TITLE_MAX_CHARS } from "@/config/rules";
 import type { Db } from "@/db";
 import { consents, events, members, users } from "@/db/schema";
 import { addDays } from "@/lib/time";
@@ -190,7 +190,8 @@ describe("starting to join", () => {
     [{ birthYear: 1800 }, "year of birth"],
     [{ birthYear: 2001.5 }, "year of birth"],
     [{ roleTitle: "Engineer, call 98765 43210" }, "phone number"],
-    [{ employer: "x".repeat(ABOUT_MAX_CHARS + 1) }, "employer"],
+    [{ roleTitle: "x".repeat(ROLE_TITLE_MAX_CHARS + 1) }, "What you do"],
+    [{ employer: "x".repeat(EMPLOYER_MAX_CHARS + 1) }, "employer"],
   ])("refuses %j as invalid, with a message naming the %s", async (change, named) => {
     const db = await testDb();
     const user = await makeAccount(db);
@@ -406,7 +407,7 @@ describe("privacy choices", () => {
     const choices = { hideFromCollege: false, hideFromEmployer: false, hideFromHomeState: false };
 
     expect(
-      await setPrivacyChoices(db, ananya.id, { ...choices, employer: "x".repeat(ABOUT_MAX_CHARS + 1) }, NOW),
+      await setPrivacyChoices(db, ananya.id, { ...choices, employer: "x".repeat(EMPLOYER_MAX_CHARS + 1) }, NOW),
     ).toMatchObject({ ok: false, error: "invalid" });
     expect(await setPrivacyChoices(db, user.id, choices, NOW)).toMatchObject({ ok: false, error: "no_membership" });
   });

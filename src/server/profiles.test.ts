@@ -1,9 +1,9 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { RESPONSE_WINDOW_HOURS } from "@/config/rules";
+import { KEEP_DAYS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
 import { answers, blocks, memberPhotos, profileViews, users } from "@/db/schema";
-import { addHours } from "@/lib/time";
+import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
@@ -78,12 +78,16 @@ describe("a profile is shown only through the visibility rule", () => {
     expect(await getPhotoFor(db, rohit.id, ananya.id, NOW)).toBeNull();
   });
 
-  it("stops showing him to her once she passes on his answer", async () => {
+  it("keeps showing him to her for as long after a pass as after a keep, then stops", async () => {
     const { db, ananya, rohit, answer } = await askedAndAnswered();
     await db.update(answers).set({ decision: "pass", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
 
-    expect(await getProfileFor(db, ananya.id, rohit.id, NOW)).toBeNull();
-    expect(await getPhotoFor(db, ananya.id, rohit.id, NOW)).toBeNull();
+    // His Seen-by list mirrors this view, so a pass must not end it any sooner than a keep would.
+    expect((await getProfileFor(db, ananya.id, rohit.id, NOW))?.access).toBe("full");
+
+    const horizon = addDays(NOW, KEEP_DAYS);
+    expect(await getProfileFor(db, ananya.id, rohit.id, horizon)).toBeNull();
+    expect(await getPhotoFor(db, ananya.id, rohit.id, horizon)).toBeNull();
   });
 
   it("shows nothing across a block, even during an introduction", async () => {

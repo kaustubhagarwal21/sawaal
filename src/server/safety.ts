@@ -15,11 +15,12 @@ import {
   type ReportCategory,
   type ReportStatus,
 } from "@/config/options";
-import { GRIEVANCE_DAYS, TAKEDOWN_HOURS } from "@/config/rules";
+import { GRIEVANCE_DAYS, REPORT_DETAILS_MAX_CHARS, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, blocks, introductions, members, questions, reports, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
+import { isId } from "./eligibility";
 import { notify, recordEvent } from "./notices";
 import { refundIntroductionFee } from "./refunds";
 import { fail, type Result } from "./result";
@@ -33,8 +34,8 @@ import { fail, type Result } from "./result";
  * looked, because the law allows two hours and nobody is awake at 3 am.
  */
 
-/** How much a member may write when describing what happened. */
-export const REPORT_DETAILS_MAX_CHARS = 1000;
+/** How much a member may write when describing what happened; the value lives in the rules. */
+export { REPORT_DETAILS_MAX_CHARS };
 
 /** An introduction that is still going: waiting for his answer, or in conversation. */
 const LIVE: IntroductionStatus[] = ["offered", "open"];
@@ -120,6 +121,44 @@ export async function blockMember(
 
   if (ended.length > 0) await tellIntroductionEnded(db, blockedId, now);
   return { ok: true, introductionsEnded: ended.length };
+}
+
+/** The one refusal for an answer that is not the actor's, whether or not it exists. */
+const ANSWER_NOT_FOUND = "We could not find that answer.";
+
+/**
+ * The person who asked the question that `answerId` replies to, but only when
+ * `actorId` wrote that answer. Null for someone else's answer and for an id
+ * that belongs to no answer alike, so a caller cannot tell the two apart.
+ */
+async function askerOfMyAnswer(db: Db, actorId: string, answerId: string): Promise<string | null> {
+  if (!isId(answerId) || !isId(actorId)) return null;
+  const rows = await db
+    .select({ askerId: questions.askerId })
+    .from(answers)
+    .innerJoin(questions, eq(answers.questionId, questions.id))
+    .where(and(eq(answers.id, answerId), eq(answers.answererId, actorId)))
+    .limit(1);
+  return rows[0]?.askerId ?? null;
+}
+
+/**
+ * Blocks the person who asked the question an answer of mine replies to.
+ *
+ * An answerer must never hold the asker's id, so he names his own answer and
+ * the server works out who asked. The result says nothing about her: the same
+ * shape as `blockMember`, and the same refusal for an answer that is not his
+ * as for one that does not exist.
+ */
+export async function blockByAnswer(
+  db: Db,
+  actorId: string,
+  answerId: string,
+  now: Date,
+): Promise<Result<{ introductionsEnded: number }, BlockError>> {
+  const askerId = await askerOfMyAnswer(db, actorId, answerId);
+  if (askerId === null) return fail("not_found", ANSWER_NOT_FOUND);
+  return blockMember(db, actorId, askerId, now);
 }
 
 // --------------------------------------------------------------- reporting
@@ -234,6 +273,28 @@ export async function reportMember(
 
   await recordEvent(db, { type: "report_filed", userId: reporterId, meta: { reportId, category, hiddenNow }, now });
   return { ok: true, reportId, hiddenNow };
+}
+
+/** A report made through an answer: everything but the person, whom the server finds. */
+export type ReportByAnswerInput = Omit<ReportInput, "subjectId">;
+
+/**
+ * Reports the person who asked the question an answer of mine replies to.
+ *
+ * As with `blockByAnswer`, the writer names his own answer and never learns
+ * who asked: the result has the shape of `reportMember`'s, and an answer that
+ * is not his is refused exactly like one that does not exist.
+ */
+export async function reportByAnswer(
+  db: Db,
+  actorId: string,
+  answerId: string,
+  input: ReportByAnswerInput,
+  now: Date,
+): Promise<Result<{ reportId: string; hiddenNow: boolean }, ReportError | "not_found">> {
+  const askerId = await askerOfMyAnswer(db, actorId, answerId);
+  if (askerId === null) return fail("not_found", ANSWER_NOT_FOUND);
+  return reportMember(db, actorId, { ...input, subjectId: askerId }, now);
 }
 
 // ------------------------------------------------------ the founder's queue

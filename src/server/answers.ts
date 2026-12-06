@@ -7,6 +7,7 @@ import {
   ANSWERS_PER_QUESTION,
   ANSWER_MAX_CHARS,
   FOLLOWUP_MAX_CHARS,
+  FOLLOWUP_MIN_CHARS,
   FOLLOWUP_REPLY_HOURS,
   KEEP_DAYS,
   NO_RESPONSE_LOCKOUT_DAYS,
@@ -29,9 +30,6 @@ import { fail, type Result } from "./result";
  * answer was read, and never whether it was kept or passed. To the asker: she
  * is not timed, and an answerer learns nothing about her from anything here.
  */
-
-/** A follow-up shorter than this cannot be a question. */
-const FOLLOWUP_MIN_CHARS = 5;
 
 // ---------------------------------------------------------- writing an answer
 
@@ -108,20 +106,26 @@ export async function submitAnswer(
 
     const [total] = await tx.select({ n: count() }).from(answers).where(eq(answers.questionId, questionId));
     if (total.n === ANSWERS_PER_QUESTION) {
-      await notify(tx, {
-        toUserId: lockedQuestion[0].askerId,
-        subject: `Your question has all ${ANSWERS_PER_QUESTION} answers`,
-        body:
-          `Your question now has ${ANSWERS_PER_QUESTION} answers and is closed to new ones. ` +
-          "Read them whenever it suits you. Nothing is held against you if you wait: " +
-          `an answer you have not decided on after ${UNREAD_RETURN_DAYS} days simply goes back to its writer.`,
-        link: `/question/${questionId}`,
-        now,
-      });
+      await notify(tx, { toUserId: lockedQuestion[0].askerId, ...questionFullNotice(questionId), now });
     }
 
     return { ok: true, answerId: answer.id };
   });
+}
+
+/**
+ * What the asker is told when the last place on her question is taken. The
+ * demo engine sends the same notice when a persona's answer takes that place.
+ */
+export function questionFullNotice(questionId: string): { subject: string; body: string; link: string } {
+  return {
+    subject: `Your question has all ${ANSWERS_PER_QUESTION} answers`,
+    body:
+      `Your question now has ${ANSWERS_PER_QUESTION} answers and is closed to new ones. ` +
+      "Read them whenever it suits you. Nothing is held against you if you wait: " +
+      `an answer you have not decided on after ${UNREAD_RETURN_DAYS} days goes back to its writer, and nothing else happens.`,
+    link: `/question/${questionId}`,
+  };
 }
 
 // -------------------------------------------------------- deciding on answers

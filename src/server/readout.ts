@@ -3,7 +3,7 @@ import "server-only";
 import { and, eq } from "drizzle-orm";
 
 import { ANSWER_TAGS, type AnswerTag } from "@/config/options";
-import { TAG_SUPPRESSION_MIN } from "@/config/rules";
+import { TAG_LOOKBACK_DAYS, TAG_SUPPRESSION_MIN } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, introductions, profileViews, questions } from "@/db/schema";
 import { inTen, shareWithNone } from "@/lib/odds";
@@ -28,12 +28,8 @@ import { answersUsedThisWeek, cityNumbers, waitingPosition } from "./places";
  * It is not a score, and nobody else can see it.
  */
 
-/**
- * How far back the tags look. Long enough for five different readers to have
- * tagged a man who writes two answers a week, short enough to describe how he
- * writes now.
- */
-export const TAG_LOOKBACK_DAYS = 90;
+/** How far back the tags look; the value lives in the rules. Re-exported for older callers. */
+export { TAG_LOOKBACK_DAYS };
 
 export type MyPeriod = {
   /** Answers he wrote in the period. */

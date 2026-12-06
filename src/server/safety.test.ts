@@ -13,9 +13,11 @@ import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestio
 import { createTestDb } from "../../test/test-db";
 import {
   REPORT_DETAILS_MAX_CHARS,
+  blockByAnswer,
   blockMember,
   isFounder,
   listReports,
+  reportByAnswer,
   reportMember,
   resolveReport,
   subjectRefFor,
@@ -303,6 +305,122 @@ describe("filing a report", () => {
       category: "intimate_image",
       hiddenNow: true,
     });
+  });
+});
+
+describe("blocking and reporting through an answer", () => {
+  /** Ananya asked and Rohit answered. She has not introduced herself, so he must not learn who she is. */
+  async function answered() {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    const question = await makeQuestion(db, ananya.id);
+    const answer = await makeAnswer(db, question.id, rohit.id);
+    return { db, ananya, rohit, question, answer };
+  }
+
+  const rude = { category: "harassment", details: "  The follow-up was rude.  " };
+
+  it("blocks the person who asked, worked out on the server from the writer's own answer", async () => {
+    const { db, ananya, rohit, answer } = await answered();
+    expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("full");
+
+    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({ ok: true, introductionsEnded: 0 });
+
+    const rows = await db.select().from(blocks);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ blockerId: rohit.id, blockedId: ananya.id });
+    expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("none");
+  });
+
+  it("ends an introduction still going between them, as a block by id would", async () => {
+    const { db, ananya, rohit, answer, introduction } = await introduced("offered");
+
+    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({ ok: true, introductionsEnded: 1 });
+    expect(await introductionRow(db, introduction.id)).toMatchObject({ status: "closed", endedBy: rohit.id, endReason: "blocked" });
+    const told = await noticesFor(db, ananya.id);
+    expect(told).toHaveLength(1);
+    expect(`${told[0].subject} ${told[0].body}`.toLowerCase()).not.toContain("block");
+  });
+
+  it("files a report about the person who asked, stored exactly as a report by id", async () => {
+    const { db, ananya, rohit, answer } = await answered();
+    const result = await reportByAnswer(db, rohit.id, answer.id, rude, NOW);
+
+    const [stored] = await db.select().from(reports);
+    expect(stored).toMatchObject({
+      reporterId: rohit.id,
+      subjectId: ananya.id,
+      subjectRef: subjectRefFor(ananya.id),
+      introductionId: null,
+      category: "harassment",
+      details: "The follow-up was rude.",
+      status: "open",
+    });
+    expect(result).toEqual({ ok: true, reportId: stored.id, hiddenNow: false });
+  });
+
+  it("hides her at once for a serious category, and still checks what was typed", async () => {
+    const { db, ananya, rohit, answer } = await answered();
+
+    expect(await reportByAnswer(db, rohit.id, answer.id, { category: "boring", details: "" }, NOW)).toMatchObject({
+      ok: false,
+      error: "unknown_category",
+    });
+    const tooLong = { category: "other", details: "x".repeat(REPORT_DETAILS_MAX_CHARS + 1) };
+    expect(await reportByAnswer(db, rohit.id, answer.id, tooLong, NOW)).toMatchObject({ ok: false, error: "details_too_long" });
+    expect(await db.select().from(reports)).toHaveLength(0);
+
+    const serious = await reportByAnswer(db, rohit.id, answer.id, { category: "intimate_image", details: "" }, NOW);
+    expect(serious).toMatchObject({ ok: true, hiddenNow: true });
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(true);
+    expect((await memberRow(db, rohit.id)).hiddenPendingReview).toBe(false);
+  });
+
+  it("returns and records nothing that identifies the person who asked", async () => {
+    const { db, ananya, rohit, answer } = await answered();
+    const reported = await reportByAnswer(db, rohit.id, answer.id, rude, NOW);
+    const blocked = await blockByAnswer(db, rohit.id, answer.id, NOW);
+
+    for (const result of [reported, blocked]) {
+      expect(JSON.stringify(result)).not.toContain(ananya.id);
+      expect(JSON.stringify(result)).not.toContain("Ananya");
+    }
+    const [filed] = await db.select().from(events).where(eq(events.type, "report_filed"));
+    expect(filed.userId).toBe(rohit.id);
+    expect(JSON.stringify(filed.meta)).not.toContain(ananya.id);
+    // Nothing reaches him either: no notice names her or tells him anything.
+    expect(await noticesFor(db, rohit.id)).toHaveLength(0);
+  });
+
+  it("refuses someone else's answer exactly as it refuses an answer that does not exist", async () => {
+    const { db, ananya, answer } = await answered();
+    const imran = await makeAnswerer(db, { name: "Imran" });
+
+    const block = {
+      stranger: await blockByAnswer(db, imran.id, answer.id, NOW),
+      // The asker herself did not write the answer either; she blocks by id, never through his answer.
+      asker: await blockByAnswer(db, ananya.id, answer.id, NOW),
+      nowhere: await blockByAnswer(db, imran.id, randomUUID(), NOW),
+      malformed: await blockByAnswer(db, imran.id, "not-an-id", NOW),
+    };
+    expect(block.nowhere).toMatchObject({ ok: false, error: "not_found" });
+    expect(block.stranger).toEqual(block.nowhere);
+    expect(block.asker).toEqual(block.nowhere);
+    expect(block.malformed).toEqual(block.nowhere);
+
+    const report = {
+      stranger: await reportByAnswer(db, imran.id, answer.id, rude, NOW),
+      nowhere: await reportByAnswer(db, imran.id, randomUUID(), rude, NOW),
+      malformed: await reportByAnswer(db, imran.id, "not-an-id", rude, NOW),
+    };
+    expect(report.nowhere).toMatchObject({ ok: false, error: "not_found" });
+    expect(report.stranger).toEqual(report.nowhere);
+    expect(report.malformed).toEqual(report.nowhere);
+
+    expect(await db.select().from(blocks)).toHaveLength(0);
+    expect(await db.select().from(reports)).toHaveLength(0);
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
   });
 });
 

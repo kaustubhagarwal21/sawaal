@@ -26,6 +26,7 @@ import {
   decideAnswer,
   myAnswers,
   passTheRest,
+  questionFullNotice,
   replyToFollowup,
   returnUnreadSlots,
   submitAnswer,
@@ -173,6 +174,9 @@ describe("writing an answer", () => {
     expect(notices).toHaveLength(1);
     expect(notices[0].subject).toContain(String(ANSWERS_PER_QUESTION));
     expect(notices[0].body).toContain("whenever it suits you");
+    expect(notices[0]).toMatchObject(questionFullNotice(question.id));
+    // Shown as it is written, so it keeps to the house style: no "simply" and no "just".
+    expect(notices[0].body).not.toMatch(/\b(simply|just)\b/i);
     expect(notices[0].createdAt.getTime()).toBe(NOW.getTime());
 
     const refused = await submitAnswer(db, ninth.id, question.id, { text: A_GOOD_ANSWER, pasted: false }, NOW);

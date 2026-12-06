@@ -7,7 +7,8 @@ const root = import.meta.dirname;
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    // Server and library tests sit beside their code; screen tests live in test/.
+    include: ["src/**/*.test.ts", "test/**/*.test.ts"],
     setupFiles: ["test/setup.ts"],
     // Most tests start a real in-memory Postgres. That is heavier than a
     // typical unit test, so allow more time and run fewer files at once.

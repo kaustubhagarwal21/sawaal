@@ -44,6 +44,8 @@ export const KEEP_DAYS = 14;
 
 /** She may ask one follow-up on a kept answer, while still unseen. */
 export const FOLLOWUP_MAX_CHARS = 140;
+/** A follow-up shorter than this cannot be a question. */
+export const FOLLOWUP_MIN_CHARS = 5;
 export const FOLLOWUP_REPLY_HOURS = 72;
 
 // ---------------------------------------------------------- weekly allowance
@@ -67,6 +69,9 @@ export const WEEK_DAYS = 7;
 export const MAX_INTRODUCTIONS_PER_QUESTION = 2;
 
 export const OPENING_LINE_MAX_CHARS = 200;
+
+/** The longest note either person may leave when ending an introduction: a sentence, not a letter. */
+export const END_REASON_MAX_CHARS = 200;
 
 /**
  * The only clock in the product runs on the answerer: once someone has
@@ -97,6 +102,8 @@ export const FIRST_INTRODUCTION_FREE = true;
 
 /** One no-questions-asked free introduction a year. */
 export const WAIVERS_PER_YEAR = 1;
+/** "A year" for the purpose of the yearly waiver: a rolling 365 days, not the calendar year. */
+export const WAIVER_YEAR_DAYS = 365;
 
 /** The fee goes back to its source if she never replies after his yes. */
 export const REFUND_IF_SILENT_DAYS = 7;
@@ -130,12 +137,22 @@ export const AGE_BAND_YEARS = 4;
 export const DEFAULT_AGE_RANGE_BELOW = 1;
 export const DEFAULT_AGE_RANGE_ABOVE = 6;
 
+/** The oldest age the "who may answer" range can reach. It only keeps a typing slip from being stored as a filter; it is not a view on who should date whom. */
+export const OLDEST_AGE_IN_FILTER = 70;
+
 export const ABOUT_MAX_CHARS = 160;
+
+/** What you do and where you work: one line each, as long as one of the three lines about you. */
+export const ROLE_TITLE_MAX_CHARS = ABOUT_MAX_CHARS;
+export const EMPLOYER_MAX_CHARS = ABOUT_MAX_CHARS;
 
 // ------------------------------------------------------------------ readout
 
 /** A tag reaches its subject only once this many different readers have used tags on his answers, so no single reader can be identified. */
 export const TAG_SUPPRESSION_MIN = 5;
+
+/** How far back tags look: long enough for five readers to tag a man who writes two answers a week, short enough to describe how he writes now. */
+export const TAG_LOOKBACK_DAYS = 90;
 
 /** Periods the Readout and the Board report on, in days. */
 export const REPORT_PERIODS_DAYS = [7, 28] as const;
@@ -144,6 +161,11 @@ export const REPORT_PERIODS_DAYS = [7, 28] as const;
 
 /** "Let an evening pass" moves the demo clock forward by this much. */
 export const DEMO_STEP_HOURS = 12;
+
+// ------------------------------------------------------------------- safety
+
+/** How much a member may write when describing what happened: room for dates and what was said. */
+export const REPORT_DETAILS_MAX_CHARS = 1000;
 
 // --------------------------------------------------- statutory response times
 

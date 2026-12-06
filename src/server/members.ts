@@ -19,7 +19,7 @@ import {
   type Seeking,
   type Verification,
 } from "@/config/options";
-import { ABOUT_MAX_CHARS, MIN_AGE } from "@/config/rules";
+import { ABOUT_MAX_CHARS, EMPLOYER_MAX_CHARS, MIN_AGE, ROLE_TITLE_MAX_CHARS } from "@/config/rules";
 import type { Db } from "@/db";
 import { members, users } from "@/db/schema";
 import { ageFrom, isCertainlyAdult } from "@/lib/age";
@@ -75,14 +75,14 @@ function checkedLanguages(chosen: readonly string[]): string[] | null {
 
 /**
  * Tidies a short piece of text the member wrote about themselves and checks
- * it. A profile is read by people who have not been introduced, so it may
- * not carry a phone number, an email, a payment id or a link: that would be
- * a way round the rule that she decides who can reach her.
+ * it against its length limit. A profile is read by people who have not been
+ * introduced, so it may not carry a phone number, an email, a payment id or a
+ * link: that would be a way round the rule that she decides who can reach her.
  */
-function checkedLine(raw: string, what: string): { ok: true; text: string } | Failure<"bad_text"> {
+function checkedLine(raw: string, what: string, maxChars: number): { ok: true; text: string } | Failure<"bad_text"> {
   const text = tidy(raw);
-  if (text.length > ABOUT_MAX_CHARS) {
-    return fail("bad_text", `${what} can be at most ${ABOUT_MAX_CHARS} characters.`);
+  if (text.length > maxChars) {
+    return fail("bad_text", `${what} can be at most ${maxChars} characters.`);
   }
   if (findContactDetails(text).length > 0) {
     return fail("bad_text", `${what} cannot include a phone number, email, payment id or link.`);
@@ -143,11 +143,11 @@ export async function startMembership(
   if (!isOneOf(SEEKING, input.seeking)) return fail("invalid", "Please choose who you are looking for from the list.");
   if (!isOneOf(INTENTS, input.intent)) return fail("invalid", "Please choose what you are looking for from the list.");
 
-  const roleTitle = checkedLine(input.roleTitle ?? "", "What you do");
+  const roleTitle = checkedLine(input.roleTitle ?? "", "What you do", ROLE_TITLE_MAX_CHARS);
   if (!roleTitle.ok) return fail("invalid", roleTitle.message);
   const employer = tidy(input.employer ?? "");
-  if (employer.length > ABOUT_MAX_CHARS) {
-    return fail("invalid", `Your employer's name can be at most ${ABOUT_MAX_CHARS} characters.`);
+  if (employer.length > EMPLOYER_MAX_CHARS) {
+    return fail("invalid", `Your employer's name can be at most ${EMPLOYER_MAX_CHARS} characters.`);
   }
 
   for (let attempt = 0; attempt < CODE_ATTEMPTS; attempt += 1) {
@@ -206,13 +206,13 @@ export async function updateProfile(
   const member = await findMember(db, userId);
   if (!member) return fail("no_membership", NO_MEMBERSHIP);
 
-  const aboutWeekend = checkedLine(input.aboutWeekend, "Each line about you");
+  const aboutWeekend = checkedLine(input.aboutWeekend, "Each line about you", ABOUT_MAX_CHARS);
   if (!aboutWeekend.ok) return aboutWeekend;
-  const aboutSurprise = checkedLine(input.aboutSurprise, "Each line about you");
+  const aboutSurprise = checkedLine(input.aboutSurprise, "Each line about you", ABOUT_MAX_CHARS);
   if (!aboutSurprise.ok) return aboutSurprise;
-  const aboutLookingFor = checkedLine(input.aboutLookingFor, "Each line about you");
+  const aboutLookingFor = checkedLine(input.aboutLookingFor, "Each line about you", ABOUT_MAX_CHARS);
   if (!aboutLookingFor.ok) return aboutLookingFor;
-  const roleTitle = checkedLine(input.roleTitle, "What you do");
+  const roleTitle = checkedLine(input.roleTitle, "What you do", ROLE_TITLE_MAX_CHARS);
   if (!roleTitle.ok) return roleTitle;
 
   // While joining, the lines can be saved half done. Once the profile is in
@@ -283,8 +283,8 @@ export async function setPrivacyChoices(
   let employer = member.employer;
   if (choices.employer !== undefined) {
     const typed = tidy(choices.employer);
-    if (typed.length > ABOUT_MAX_CHARS) {
-      return fail("invalid", `Your employer's name can be at most ${ABOUT_MAX_CHARS} characters.`);
+    if (typed.length > EMPLOYER_MAX_CHARS) {
+      return fail("invalid", `Your employer's name can be at most ${EMPLOYER_MAX_CHARS} characters.`);
     }
     employer = typed || null;
   }

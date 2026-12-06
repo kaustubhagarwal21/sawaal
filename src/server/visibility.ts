@@ -2,7 +2,7 @@ import "server-only";
 
 import { and, desc, eq, inArray, or } from "drizzle-orm";
 
-import { KEEP_DAYS } from "@/config/rules";
+import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import type { Decision, IntroductionStatus } from "@/config/options";
 import type { Db } from "@/db";
 import { answers, blocks, introductions, members, profileViews, questions, users } from "@/db/schema";
@@ -34,21 +34,40 @@ export type ProfileAccess = "none" | "intro" | "full" | "self";
 
 const LIVE: IntroductionStatus[] = ["offered", "open"];
 
+type AnswerState = { decision: Decision | null; decidedAt: Date | null; slotReturnedAt: Date | null };
+
 /**
  * Does an answer still let the asker read its writer's profile?
- * Yes while she has not decided (and the answer has not timed out), while
- * she is keeping it (for a limited time), and while an introduction that came
- * from it is alive. Not after a pass, and not after an introduction has ended.
+ *
+ * With an introduction that came from it: while that introduction is offered
+ * or open. Before she has decided: until the answer goes back to its writer
+ * unread. Once she has decided, keep or pass alike: until `KEEP_DAYS` after
+ * the decision. Keep and pass end at the same moment on purpose. The writer's
+ * Seen-by list mirrors this rule, and an honest list must not tell him which
+ * of the two she chose.
  */
-export function answerOpensProfile(
-  answer: { decision: Decision | null; decidedAt: Date | null; slotReturnedAt: Date | null },
-  introductionStatus: IntroductionStatus | null,
-  now: Date,
-): boolean {
+export function answerOpensProfile(answer: AnswerState, introductionStatus: IntroductionStatus | null, now: Date): boolean {
   if (introductionStatus !== null) return LIVE.includes(introductionStatus);
   if (answer.decision === null) return answer.slotReturnedAt === null;
-  if (answer.decision === "keep") return answer.decidedAt !== null && addDays(answer.decidedAt, KEEP_DAYS) > now;
-  return false;
+  return answer.decidedAt !== null && addDays(answer.decidedAt, KEEP_DAYS) > now;
+}
+
+/**
+ * When the view an answer opens will end as things stand, for the Seen-by
+ * line. Null while an introduction is alive: it lasts as long as that does.
+ */
+function answerViewEnds(
+  answer: AnswerState & { createdAt: Date },
+  introductionStatus: IntroductionStatus | null,
+): Date | null {
+  if (introductionStatus !== null) return null;
+  if (answer.decision === null) return addDays(answer.createdAt, UNREAD_RETURN_DAYS);
+  return answer.decidedAt === null ? null : addDays(answer.decidedAt, KEEP_DAYS);
+}
+
+/** Seen by names people by first name only. Kept here because profiles.ts already depends on this file. */
+function firstNameOf(displayName: string): string {
+  return displayName.trim().split(/\s+/)[0] ?? "";
 }
 
 export async function isBlockedEitherWay(db: Db, a: string, b: string): Promise<boolean> {
@@ -124,15 +143,21 @@ export async function recordProfileView(db: Db, viewerId: string, subjectId: str
 
 /** One line of the "Seen by" list. */
 export type SeenByEntry = {
-  viewerId: string;
+  /** Stable and unique within the list, and made only of my own records, so it says nothing about the viewer. */
+  key: string;
   /**
-   * Null when the viewer is someone whose question I answered and who has not
-   * introduced herself. She can read my profile; I must not learn who she is.
+   * Null unless that person has introduced herself to me or I introduced
+   * myself to them. Someone whose question I answered, and who has not
+   * introduced herself, can read my profile; I must not learn who she is.
    */
+  viewerId: string | null;
+  /** A first name only, and null exactly when `viewerId` is. */
   viewerName: string | null;
   reason: "i_answered" | "i_introduced_myself";
   access: "intro" | "full";
   since: Date;
+  /** When the view ends as things stand; null while it lasts as long as an introduction does. */
+  until: Date | null;
   questionText: string;
   answerId: string;
   /** Present when there is an introduction that could be withdrawn or closed. */
@@ -141,14 +166,17 @@ export type SeenByEntry = {
   lastOpenedAt: Date | null;
 };
 
+/** A line before the checks: the viewer's id is needed to check and date it, and is dropped unless they are named. */
+type Candidate = Omit<SeenByEntry, "viewerId" | "lastOpenedAt"> & { viewer: string; named: boolean };
+
 /**
  * The mirror of `profileAccess`: everyone who can see my profile right now,
- * and why. A new asker's list is empty, and the product says so on her first
- * screen: "Seen by 0 people".
+ * why, and until when. A new asker's list is empty, and the product says so
+ * on her first screen: "Seen by 0 people".
  */
 export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<SeenByEntry[]> {
   if (!(await isShowable(db, userId))) return [];
-  const entries: SeenByEntry[] = [];
+  const entries: Candidate[] = [];
 
   // People whose questions I answered.
   const myAnswers = await db
@@ -172,17 +200,20 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
 
   for (const row of myAnswers) {
     if (!answerOpensProfile(row, row.introductionStatus, now)) continue;
+    // Past the check above, an introduction on this answer is a live one: she has introduced herself.
     const introduced = row.introductionStatus !== null;
     entries.push({
-      viewerId: row.askerId,
-      viewerName: introduced ? row.askerName : null,
+      key: `answer:${row.answerId}`,
+      viewer: row.askerId,
+      named: introduced,
+      viewerName: introduced ? firstNameOf(row.askerName) : null,
       reason: "i_answered",
       access: "full",
       since: row.createdAt,
+      until: answerViewEnds(row, row.introductionStatus),
       questionText: row.questionText,
       answerId: row.answerId,
       introductionId: row.introductionId,
-      lastOpenedAt: null,
     });
   }
 
@@ -204,29 +235,36 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
 
   for (const row of myIntroductions) {
     entries.push({
-      viewerId: row.answererId,
-      viewerName: row.answererName,
+      key: `introduction:${row.introductionId}`,
+      viewer: row.answererId,
+      named: true,
+      viewerName: firstNameOf(row.answererName),
       reason: "i_introduced_myself",
       access: row.status === "open" ? "full" : "intro",
       since: row.createdAt,
+      until: null,
       questionText: row.questionText,
       answerId: row.answerId,
       introductionId: row.introductionId,
-      lastOpenedAt: null,
     });
   }
 
   // Leave out anyone who could not actually load the profile (blocked, suspended, paused).
   const visible: SeenByEntry[] = [];
-  for (const entry of entries) {
-    if ((await profileAccess(db, entry.viewerId, userId, now)) === "none") continue;
+  for (const { viewer, named, ...entry } of entries) {
+    if ((await profileAccess(db, viewer, userId, now)) === "none") continue;
     const opened = await db
       .select({ at: profileViews.at })
       .from(profileViews)
-      .where(and(eq(profileViews.viewerId, entry.viewerId), eq(profileViews.subjectId, userId)))
+      .where(and(eq(profileViews.viewerId, viewer), eq(profileViews.subjectId, userId)))
       .orderBy(desc(profileViews.at))
       .limit(1);
-    visible.push({ ...entry, lastOpenedAt: opened[0]?.at ?? null });
+    visible.push({
+      ...entry,
+      viewerId: named ? viewer : null,
+      viewerName: named ? entry.viewerName : null,
+      lastOpenedAt: opened[0]?.at ?? null,
+    });
   }
 
   return visible.sort((a, b) => b.since.getTime() - a.since.getTime());

@@ -7,8 +7,10 @@ import { z } from "zod";
 import { DEMO_MODE, demoEmail } from "@/config/demo";
 import { getDb } from "@/db";
 import { users } from "@/db/schema";
+import { ensureDemo } from "@/demo/engine";
 import { problem, type FormState } from "@/lib/form-state";
 
+import { appNow } from "../clock";
 import { checkCredentials, createAccount } from "./accounts";
 import { endSession, startSession } from "./current-user";
 
@@ -29,6 +31,8 @@ export async function signInAction(_previous: FormState, formData: FormData): Pr
   if (!email || !password) return problem("Enter your email address and password.");
 
   const db = await getDb();
+  // On an empty demo database the personas' accounts exist only once the city is seeded.
+  await ensureDemo(db, await appNow(db));
   const user = await checkCredentials(db, email, password);
   // One message for a wrong password and an unknown email, so the form cannot be used to find out who has an account.
   if (!user) return problem("That email address and password do not match an account.");
@@ -78,6 +82,8 @@ export async function signInAsPersonaAction(formData: FormData): Promise<void> {
   if (!DEMO_MODE || !/^[a-z0-9-]{1,40}$/.test(key)) redirect("/login");
 
   const db = await getDb();
+  // The first door opened on an empty database seeds the city: until then there is no persona to find.
+  await ensureDemo(db, await appNow(db));
   const rows = await db
     .select({ id: users.id, role: users.role })
     .from(users)
