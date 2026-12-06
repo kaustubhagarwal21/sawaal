@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Anek_Latin, Castoro } from "next/font/google";
 
+import { ServiceWorker } from "@/components/shell/ServiceWorker";
 import { APP_NAME, ONE_LINE } from "@/config/brand";
 
 import "./globals.css";
@@ -44,7 +45,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en-IN" className={`${castoro.variable} ${anek.variable} antialiased`}>
-      <body className="min-h-dvh">{children}</body>
+      <body className="min-h-dvh">
+        {children}
+        <ServiceWorker />
+      </body>
     </html>
   );
 }

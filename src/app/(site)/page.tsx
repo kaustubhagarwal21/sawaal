@@ -8,6 +8,8 @@ import { DEMO_MODE } from "@/config/demo";
 import { ANSWERS_PER_QUESTION } from "@/config/rules";
 import { signInAsPersonaAction } from "@/server/auth/actions";
 
+import { BoardStrip } from "./board/BoardStrip";
+
 /**
  * The front page. It opens on the sentence every new member reads first,
  * because that sentence is the product: nobody is listed.
@@ -28,6 +30,8 @@ export default function LandingPage() {
       </p>
 
       {DEMO_MODE ? <Doors /> : null}
+
+      <BoardStrip />
 
       <h2 className="mb-3 mt-12 text-[1.5rem]">What each of them sees</h2>
       <div className="grid gap-4 sm:grid-cols-2">
