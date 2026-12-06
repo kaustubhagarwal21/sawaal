@@ -1,0 +1,134 @@
+import { nameToStart } from "../introductions/stages";
+import { dayLabel, momentLabel } from "../introductions/when";
+
+/**
+ * The words of the Seen-by list.
+ *
+ * Seen by is the mirror of the visibility rule: everyone who can open my
+ * profile right now, why, and until when. Its first duty is to the person
+ * who asked a question I answered and has not introduced herself: she can
+ * read my profile, and I must learn nothing about who she is. So her line
+ * names her question, never her, and carries no id of hers at all.
+ */
+
+/** One entry as the server's `whoCanSeeMe` returns it (the shape agreed on 6 Dec). */
+export type SeenByInput = {
+  key: string;
+  viewerName: string | null;
+  reason: "i_answered" | "i_introduced_myself";
+  access: "intro" | "full";
+  since: Date;
+  until: Date | null;
+  questionText: string;
+  answerId: string;
+  introductionId: string | null;
+  lastOpenedAt: Date | null;
+};
+
+export type SeenByAction =
+  /** End an unnamed asker's view through my own answer: the server finds who asked. */
+  | { kind: "stop_showing"; answerId: string }
+  | { kind: "withdraw"; introductionId: string }
+  | { kind: "close"; introductionId: string }
+  | { kind: "go"; introductionId: string };
+
+export type SeenByLine = {
+  key: string;
+  /** A first name once the two have been introduced; null for an asker who has not introduced herself. */
+  name: string | null;
+  who: string;
+  sees: string;
+  since: string;
+  opened: string;
+  /** Whether they have opened the profile, for the tick in the margin. */
+  hasOpened: boolean;
+  actions: SeenByAction[];
+};
+
+function quoted(text: string): string {
+  return `“${text}”`;
+}
+
+export function seenByLine(entry: SeenByInput): SeenByLine {
+  const question = quoted(entry.questionText);
+  const hasOpened = entry.lastOpenedAt !== null;
+  const openedOn = entry.lastOpenedAt ? momentLabel(entry.lastOpenedAt) : "";
+
+  // Someone whose question I answered and who has not introduced herself.
+  if (entry.viewerName === null) {
+    return {
+      key: entry.key,
+      name: null,
+      who: `The person who asked ${question} can see your profile ${entry.until ? `until ${dayLabel(entry.until)}` : "for now"}.`,
+      sees: "They see your whole profile, because you answered their question. You see nothing of theirs.",
+      since: `Since you answered on ${dayLabel(entry.since)}.`,
+      opened: hasOpened ? `They opened it on ${openedOn}.` : "They have not opened it.",
+      hasOpened,
+      actions: [{ kind: "stop_showing", answerId: entry.answerId }],
+    };
+  }
+
+  const name = nameToStart(entry.viewerName);
+  const opened = hasOpened ? `${name} opened it on ${openedOn}.` : `${name} has not opened it.`;
+  const go: SeenByAction[] = entry.introductionId ? [{ kind: "go", introductionId: entry.introductionId }] : [];
+
+  // Someone whose question I answered, who then introduced themselves to me.
+  if (entry.reason === "i_answered") {
+    return {
+      key: entry.key,
+      name,
+      who: `${name}, who asked ${question}, introduced themselves to you.`,
+      sees: "They can see your whole profile while the introduction lasts.",
+      since: `Since you answered on ${dayLabel(entry.since)}.`,
+      opened,
+      hasOpened,
+      actions: go,
+    };
+  }
+
+  // Someone I introduced myself to.
+  const end: SeenByAction[] = entry.introductionId
+    ? [{ kind: entry.access === "intro" ? "withdraw" : "close", introductionId: entry.introductionId }]
+    : [];
+  return {
+    key: entry.key,
+    name,
+    who: `You introduced yourself to ${name}, who answered ${question}.`,
+    sees:
+      entry.access === "intro"
+        ? `${name} sees a little of your profile until they say yes: your first name, age, photo, city and your three lines. After a yes, all of it.`
+        : `${name} said yes and can see your whole profile.`,
+    since: `Since ${dayLabel(entry.since)}.`,
+    opened,
+    hasOpened,
+    actions: [...end, ...go],
+  };
+}
+
+/**
+ * What "Seen by 0 people" means, by what this member can do. It is the
+ * product's first promise, so it says plainly how anyone comes to be here.
+ */
+export function whySeenByNobody(roles: { canAsk: boolean; canAnswer: boolean }): string[] {
+  const ways: string[] = [];
+  if (roles.canAnswer) ways.push("when you answer someone's question, the person who asked can read your profile while they decide");
+  if (roles.canAsk) ways.push("when you introduce yourself to someone who answered your question, they can see a little of it, and the rest if they say yes");
+  const lines = ["Nobody is listed here, and nobody can search for you or browse to you."];
+  if (ways.length > 0) lines.push(`Your profile opens only through something you do: ${ways.join("; and ")}.`);
+  lines.push("Whoever can see it appears here, with the reason, and you can end it.");
+  return lines;
+}
+
+/** The sentence shown after an action on this page has taken someone off the list. */
+export function afterChange(done: string | undefined): string | null {
+  switch (done) {
+    case "withdrawn":
+      return "You withdrew the introduction. They can no longer see your profile.";
+    case "closed":
+      return "The conversation is closed. They can no longer see your profile.";
+    case "stopped":
+      return "Done. The person who asked can no longer see your profile.";
+    default:
+      return null;
+  }
+}
