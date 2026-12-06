@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 
 import { DEMO_PASSWORD, FOUNDER_KEY, demoEmail } from "@/config/demo";
@@ -36,7 +36,17 @@ import { ANSWER_BANK } from "./answer-bank";
 import { generateCity, type GeneratedMember } from "./generate-city";
 import { EVALUATORS, NAMED_ANSWERERS, NAMED_ASKERS, type AskerPersona, type Persona } from "./personas";
 import { createRandom } from "./random";
-import { endOfStep, simulateCity, toWorldMember, uuidFrom, type WorldMember, type WorldRows } from "./world";
+import {
+  endOfStep,
+  simulateCity,
+  toWorldMember,
+  uuidFrom,
+  type AnswerRow,
+  type IntroductionRow,
+  type ProfileViewRow,
+  type WorldMember,
+  type WorldRows,
+} from "./world";
 
 /**
  * Fills an empty database with the demo city, and moves its background life
@@ -227,8 +237,9 @@ export async function seedCity(db: Db, now: Date): Promise<SeedResult> {
  * Moves the background city on to `now`: the whole steps that are fully in
  * the past and not yet written. The simulation is run to the last step
  * written and to the last step due, and only the difference is written: new
- * rows inserted, changed rows brought up to date. Returns how many steps were
- * applied.
+ * rows inserted, changed rows brought up to date. A background answer whose
+ * question real members have filled in the meantime is left out (see
+ * `rowsThatStillFit`). Returns how many steps were applied.
  *
  * Safe to call on every page load: with no step due it costs one read. The
  * step count is claimed inside the transaction that writes the rows, so two
@@ -244,16 +255,15 @@ export async function rollCity(db: Db, now: Date): Promise<number> {
   const city = { members: background, epoch: world.epoch, seed: world.seed };
   const before = simulateCity({ ...city, steps: world.stepsDone });
   const after = simulateCity({ ...city, steps: due });
+  const rolledFrom = endOfStep(world.epoch, world.stepsDone);
   const changes: WorldRows = {
-    ...differenceOf(before, after, endOfStep(world.epoch, world.stepsDone)),
+    ...differenceOf(before, after, rolledFrom),
     // Every background order is written again, not only the changed ones. A
     // clock job that ran before this roll may have refunded one that the
     // simulation keeps (her reply was in a step not yet written), and that
     // order would not otherwise change again. There are only a few.
     orders: after.orders,
   };
-  const touched = new Set(changes.introductions.map((introduction) => introduction.answererId));
-  const lockouts = lockoutsFrom(after, now);
 
   return db.transaction(async (tx) => {
     const claimed = await tx
@@ -263,8 +273,15 @@ export async function rollCity(db: Db, now: Date): Promise<number> {
       .returning({ key: appMeta.key });
     if (claimed.length === 0) return 0;
 
-    await writeWorld(tx, changes, { update: true });
-    // A lapse in these steps locks its answerer out, as the server's own lapse would.
+    const fitting = await rowsThatStillFit(tx, changes, after, rolledFrom);
+    await writeWorld(tx, fitting, { update: true });
+
+    // A lapse in these steps locks its answerer out, as the server's own lapse
+    // would. Only introductions in the database count: one left out never happened.
+    const touched = new Set(fitting.introductions.map((introduction) => introduction.answererId));
+    const theirs = after.introductions.filter((introduction) => touched.has(introduction.answererId));
+    const written = await storedIds(tx, introductions, theirs.map((introduction) => introduction.id));
+    const lockouts = lockoutsFrom(theirs.filter((introduction) => written.has(introduction.id)), now);
     for (const answererId of touched) {
       await tx
         .update(members)
@@ -361,7 +378,7 @@ function planCity(now: Date, sharedHash: string): Plan {
   const sides = sideCounts(profiles);
   const waiting = new Set([...city.generated.filter((one) => !one.admitted).map((one) => one.key), "vikram"]);
   const codes = memberCodes([FOUNDER_KEY, ...profiles.map((profile) => profile.key)]);
-  const lockouts = lockoutsFrom(background, now);
+  const lockouts = lockoutsFrom(background.introductions, now);
 
   const plan: Plan = {
     epoch,
@@ -566,10 +583,10 @@ function consentsWithdrawnLater(generated: readonly Profile[], now: Date): (type
     });
 }
 
-/** Who is locked out at `now` for leaving an introduction to lapse, and until when. */
-function lockoutsFrom(rows: WorldRows, now: Date): Map<string, Date> {
+/** Who is locked out at `now` for leaving one of these introductions to lapse, and until when. */
+function lockoutsFrom(introductionRows: readonly IntroductionRow[], now: Date): Map<string, Date> {
   const until = new Map<string, Date>();
-  for (const introduction of rows.introductions) {
+  for (const introduction of introductionRows) {
     if (introduction.status !== "lapsed" || introduction.endedAt === null) continue;
     const end = new Date(introduction.endedAt.getTime() + NO_RESPONSE_LOCKOUT_DAYS * DAY);
     const known = until.get(introduction.answererId);
@@ -850,6 +867,116 @@ function differenceOf(before: WorldRows, after: WorldRows, beforeEnded: Date): W
     messages: after.messages.filter((row) => row.createdAt.getTime() > cutoff),
     profileViews: after.profileViews.filter((row) => row.at.getTime() > cutoff),
   };
+}
+
+/**
+ * The rows of a roll that can still be written.
+ *
+ * The simulation leaves one place on every background question for real
+ * members, but it cannot see them, and two or three may come. So a background
+ * answer due in this roll goes in only while its question has room, as
+ * submitAnswer would allow; one that finds the question full is left out,
+ * and so is everything that hangs from it: her introduction, its messages
+ * and its order, and her look at his profile while she read it. Whether a row
+ * was written by an earlier roll is read from the database, not from the
+ * simulation, so a row left out once stays out in every later roll.
+ */
+async function rowsThatStillFit(tx: Tx, changes: WorldRows, after: WorldRows, rolledFrom: Date): Promise<WorldRows> {
+  const viewed = changes.profileViews.map(answerBeingRead(after));
+  const stored = await storedIds(tx, answers, [
+    ...changes.answers.map((answer) => answer.id),
+    ...changes.introductions.map((introduction) => introduction.answerId),
+    ...viewed.flatMap((answerId) => answerId ?? []),
+  ]);
+  const arriving = changes.answers.filter((answer) => !stored.has(answer.id) && answer.createdAt > rolledFrom);
+  const admitted = await answersWithRoom(tx, arriving);
+  const isWritten = (answerId: string) => stored.has(answerId) || admitted.has(answerId);
+
+  const keptIntroductions = changes.introductions.filter((introduction) => isWritten(introduction.answerId));
+  const introductionsThere = await storedIds(
+    tx,
+    introductions,
+    [...changes.messages, ...changes.orders].flatMap((row) => row.introductionId ?? []),
+  );
+  for (const introduction of keptIntroductions) introductionsThere.add(introduction.id);
+  const hasItsIntroduction = (introductionId: string | null) =>
+    introductionId === null || introductionsThere.has(introductionId);
+
+  return {
+    questions: changes.questions,
+    answers: changes.answers.filter((answer) => isWritten(answer.id)),
+    introductions: keptIntroductions,
+    messages: changes.messages.filter((message) => hasItsIntroduction(message.introductionId)),
+    orders: changes.orders.filter((order) => hasItsIntroduction(order.introductionId)),
+    profileViews: changes.profileViews.filter((_, index) => {
+      const answerId = viewed[index];
+      return answerId === undefined || isWritten(answerId);
+    }),
+  };
+}
+
+/**
+ * Of the background answers arriving in this roll, those that find a place:
+ * taken in the order they were written, while their question holds fewer than
+ * ANSWERS_PER_QUESTION answers, whoever wrote them. The questions are locked
+ * first, as submitAnswer locks them, so that a real member's answer cannot
+ * slip in between the count and the write.
+ */
+async function answersWithRoom(tx: Tx, arriving: readonly AnswerRow[]): Promise<Set<string>> {
+  const questionIds = [...new Set(arriving.map((answer) => answer.questionId))];
+  if (questionIds.length === 0) return new Set();
+  await tx.select({ id: questions.id }).from(questions).where(inArray(questions.id, questionIds)).for("update");
+  const counted = await tx
+    .select({ questionId: answers.questionId, taken: count() })
+    .from(answers)
+    .where(inArray(answers.questionId, questionIds))
+    .groupBy(answers.questionId);
+  const taken = new Map(counted.map((row) => [row.questionId, row.taken]));
+
+  const admitted = new Set<string>();
+  for (const answer of [...arriving].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())) {
+    const soFar = taken.get(answer.questionId) ?? 0;
+    if (soFar >= ANSWERS_PER_QUESTION) continue;
+    taken.set(answer.questionId, soFar + 1);
+    admitted.add(answer.id);
+  }
+  return admitted;
+}
+
+/**
+ * The answer she was reading when she looked at a profile. In the simulation
+ * an asker opens a profile only while reading an answer from its owner, so
+ * each look belongs to his latest answer to her by then. Undefined for a look
+ * with no such answer, which the simulation never makes.
+ */
+function answerBeingRead(rows: WorldRows): (view: ProfileViewRow) => string | undefined {
+  const askerOf = new Map(rows.questions.map((question) => [question.id, question.askerId]));
+  const byPair = new Map<string, AnswerRow[]>();
+  for (const answer of rows.answers) {
+    const pair = `${askerOf.get(answer.questionId)}:${answer.answererId}`;
+    const theirs = byPair.get(pair);
+    if (theirs) theirs.push(answer);
+    else byPair.set(pair, [answer]);
+  }
+  return (view) => {
+    let latest: AnswerRow | undefined;
+    for (const answer of byPair.get(`${view.viewerId}:${view.subjectId}`) ?? []) {
+      if (answer.createdAt <= view.at && (latest === undefined || answer.createdAt >= latest.createdAt)) latest = answer;
+    }
+    return latest?.id;
+  };
+}
+
+/** Which of these ids are rows of the table already. */
+async function storedIds(
+  tx: Tx,
+  table: typeof answers | typeof introductions,
+  ids: readonly string[],
+): Promise<Set<string>> {
+  const wanted = [...new Set(ids)];
+  if (wanted.length === 0) return new Set();
+  const rows = await tx.select({ id: table.id }).from(table).where(inArray(table.id, wanted));
+  return new Set(rows.map((row) => row.id));
 }
 
 /**

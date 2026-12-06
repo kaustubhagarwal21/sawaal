@@ -84,11 +84,15 @@ const DATE_AND_TIME = new Intl.DateTimeFormat("en-GB", {
 
 const HOUR_OF_DAY = new Intl.DateTimeFormat("en-GB", { timeZone: CITY_TIME_ZONE, hour: "numeric", hourCycle: "h23" });
 
-/** "Sunday evening, 6 December, 7.40 pm": the part of the day says at a glance how far an evening has moved things. */
+/**
+ * "Sunday evening, 6 December, 7:40 pm": the part of the day says at a glance
+ * how far an evening has moved things. The time is written as every other
+ * time in the app is, so the bar and a conversation never disagree in form.
+ */
 function demoTimeInWords(now: Date): string {
   const parts = DATE_AND_TIME.formatToParts(now);
   const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((piece) => piece.type === type)?.value ?? "";
   const hour = Number(HOUR_OF_DAY.formatToParts(now).find((piece) => piece.type === "hour")?.value ?? 0);
   const partOfDay = hour < 5 ? "night" : hour < 12 ? "morning" : hour < 17 ? "afternoon" : hour < 21 ? "evening" : "night";
-  return `${part("weekday")} ${partOfDay}, ${part("day")} ${part("month")}, ${part("hour")}.${part("minute")} ${part("dayPeriod").toLowerCase()}`;
+  return `${part("weekday")} ${partOfDay}, ${part("day")} ${part("month")}, ${part("hour")}:${part("minute")} ${part("dayPeriod").toLowerCase()}`;
 }

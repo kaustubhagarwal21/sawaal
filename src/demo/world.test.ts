@@ -18,6 +18,7 @@ import {
   RESPONSE_WINDOW_HOURS,
   SAFETY_CARD_AFTER_MESSAGES,
   UNREAD_RETURN_DAYS,
+  WAIVER_YEAR_DAYS,
   WAIVERS_PER_YEAR,
   WEEK_DAYS,
 } from "@/config/rules";
@@ -60,8 +61,6 @@ const CLOSED_NO_SOONER_THAN_DAYS = 3;
 const MET_NO_SOONER_THAN_DAYS = 4;
 /** She opens his profile while reading, a few minutes before she decides. */
 const READING_MINUTES = 15;
-/** "A year" for the waiver, as in src/server/payments.ts. */
-const WAIVER_YEAR_DAYS = 365;
 
 const EPOCH = new Date("2026-11-08T14:30:00.000Z");
 const STEPS = 56;

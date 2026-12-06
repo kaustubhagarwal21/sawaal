@@ -1,8 +1,14 @@
-import { and, asc, count, eq, gt, isNotNull } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, isNotNull } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { ANSWERS_PER_QUESTION, INTRODUCTION_FEE_INR, REFUND_IF_SILENT_DAYS } from "@/config/rules";
+import {
+  ANSWERS_PER_QUESTION,
+  DEMO_STEP_HOURS,
+  INTRODUCTION_FEE_INR,
+  REFUND_IF_SILENT_DAYS,
+  RESPONSE_WINDOW_HOURS,
+} from "@/config/rules";
 import type { Db } from "@/db";
 import {
   answers,
@@ -31,11 +37,12 @@ import {
   type Cast,
 } from "@/demo/engine";
 import { NAMED_ASKERS } from "@/demo/personas";
-import { isSeeded } from "@/demo/seed";
+import { backgroundCity, isSeeded, rollCity } from "@/demo/seed";
+import { endOfStep, simulateCity } from "@/demo/world";
 import { ageFrom } from "@/lib/age";
 import { defaultAgeRange, isEligible } from "@/lib/eligibility";
 import { addDays, addHours } from "@/lib/time";
-import { submitAnswer } from "@/server/answers";
+import { questionFullNotice, submitAnswer } from "@/server/answers";
 import { factsFromRow, findMember } from "@/server/facts";
 import { introduce, respondYes } from "@/server/introductions";
 import { ordersFor } from "@/server/payments";
@@ -195,6 +202,28 @@ describe("the first visit", () => {
     await ensureDemo(db, new Date(T0.getTime() + 30_000));
     expect(await snapshot()).toEqual(before);
   });
+
+  it("costs a page one small read while nothing is due", async () => {
+    const watched = countingStatements(db);
+    await ensureDemo(watched.db, new Date(T0.getTime() + 40_000));
+    // The only write it may make is the mark of the last visit, at most once a minute.
+    expect(watched.statements.filter((statement) => statement !== "insert")).toEqual(["select"]);
+  });
+});
+
+describe("a demo that cannot catch up", () => {
+  it("never throws, so a page or a sign-in goes on without it, and says what went wrong in the log", async () => {
+    const unreachable = new Proxy({} as Db, {
+      get() {
+        throw new Error("The database cannot be reached.");
+      },
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    onTestFinished(() => logged.mockRestore());
+
+    await expect(ensureDemo(unreachable, T0)).resolves.toBeUndefined();
+    expect(logged).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("one evening of the demo", () => {
@@ -273,6 +302,14 @@ describe("one evening of the demo", () => {
     expect(qualities).toContain("too_long");
     expect(qualities.filter((quality) => quality === "funny")).toHaveLength(1);
     expect(question.answers.some((answer) => answer.pasted)).toBe(true);
+
+    // The last place taken, she hears so in the same words a real member's answer would bring.
+    const full = questionFullNotice(mine.questionId);
+    const told = await db
+      .select({ subject: outbox.subject, body: outbox.body, link: outbox.link })
+      .from(outbox)
+      .where(and(eq(outbox.toUserId, ananya), eq(outbox.subject, full.subject)));
+    expect(told).toEqual([full]);
 
     // They arrived at the engine's pace, the last within the evening.
     const arrivals = await db
@@ -376,3 +413,69 @@ describe("one evening of the demo", () => {
     ENGINE_MS,
   );
 });
+
+describe("the first visit after days away", () => {
+  it(
+    "brings the background up to date before the clock jobs run, so they never end what a background member has answered",
+    async () => {
+      const meta = new Map((await db.select().from(appMeta)).map((row) => [row.key, row.value]));
+      const epoch = new Date(String(meta.get("world_epoch")));
+      const seed = Number(meta.get("world_seed"));
+      const done = Number(meta.get("world_steps_done"));
+      const stepOf = (at: Date) => Math.ceil((at.getTime() - epoch.getTime()) / (DEMO_STEP_HOURS * 3_600_000));
+      const ahead = simulateCity({ members: backgroundCity(epoch, seed).members, epoch, seed, steps: done + 20 });
+
+      // An introduction between background members still to come, answered yes an evening or more after it was made.
+      const answered = ahead.introductions.find(
+        (introduction) =>
+          introduction.feeBasis !== null &&
+          introduction.respondedAt !== null &&
+          stepOf(introduction.createdAt) > done &&
+          stepOf(introduction.respondedAt) > stepOf(introduction.createdAt),
+      );
+      if (!answered) throw new Error("The background has no introduction answered in a later evening.");
+      const statusOf = async () =>
+        (await db.select({ status: introductions.status }).from(introductions).where(eq(introductions.id, answered.id)))[0]
+          ?.status;
+
+      // The city reaches the evening she introduced herself, and then nobody comes for days.
+      await rollCity(db, endOfStep(epoch, stepOf(answered.createdAt)));
+      expect(await statusOf()).toBe("offered");
+
+      // The next visit comes after his time to reply has run out. By then, in the background, he has said yes.
+      const later = addHours(answered.createdAt, RESPONSE_WINDOW_HOURS + 1);
+      await runEngine(db, later);
+
+      expect(await statusOf()).not.toBe("lapsed");
+      const lapseNotices = await db
+        .select({ subject: outbox.subject })
+        .from(outbox)
+        .where(
+          and(
+            inArray(outbox.toUserId, [answered.askerId, answered.answererId]),
+            eq(outbox.link, "/introductions"),
+            eq(outbox.createdAt, later),
+          ),
+        );
+      expect(lapseNotices).toEqual([]);
+    },
+    ENGINE_MS,
+  );
+});
+
+/** The same database, with every statement a call makes through it written down by kind. */
+function countingStatements(on: Db): { db: Db; statements: string[] } {
+  const kinds = new Set(["select", "selectDistinct", "insert", "update", "delete", "execute", "transaction"]);
+  const statements: string[] = [];
+  const counted = new Proxy(on, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function" || !kinds.has(String(property))) return value;
+      return (...args: unknown[]) => {
+        statements.push(String(property));
+        return (value as (...args: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+  return { db: counted, statements };
+}

@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { toLine, type PollReply } from "@/app/(app)/chat/messages";
 import { looksLikeId } from "@/components/safety/ids";
 import { getDb } from "@/db";
+import { ensureDemo } from "@/demo/engine";
 import { getCurrentUser } from "@/server/auth/current-user";
 import { listMessages } from "@/server/chat";
 import { appNow } from "@/server/clock";
@@ -43,7 +44,10 @@ export async function GET(request: NextRequest, ctx: RouteContext<"/api/chat/[id
   }
 
   const db = await getDb();
-  const result = await listMessages(db, user.id, id, { afterId }, await appNow(db));
+  const now = await appNow(db);
+  // In the demo, a persona's reply that has fallen due is written before the new messages are read.
+  await ensureDemo(db, now);
+  const result = await listMessages(db, user.id, id, { afterId }, now);
   if (!result.ok) {
     return result.error === "not_yours" ? refusal(404, "not_found") : refusal(410, result.error, result.message);
   }

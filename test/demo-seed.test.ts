@@ -1,10 +1,10 @@
-import { and, asc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, notInArray } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { DEMO_PASSWORD, FOUNDER_KEY, demoEmail } from "@/config/demo";
 import { CITIES } from "@/config/options";
-import { ANSWERS_PER_QUESTION, REPORT_PERIODS_DAYS, WEEK_DAYS } from "@/config/rules";
+import { ANSWERS_PER_QUESTION, DEMO_STEP_HOURS, REPORT_PERIODS_DAYS, WEEK_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
 import {
   answers,
@@ -23,7 +23,7 @@ import {
 } from "@/db/schema";
 import { EVALUATORS, NAMED_ANSWERERS, NAMED_ASKERS } from "@/demo/personas";
 import { backgroundCity, isSeeded, rollCity, seedCity } from "@/demo/seed";
-import { simulateCity } from "@/demo/world";
+import { endOfStep, simulateCity } from "@/demo/world";
 import { cityCapacity } from "@/lib/allowance";
 import { returnUnreadSlots } from "@/server/answers";
 import { verifyPassword } from "@/server/auth/passwords";
@@ -34,6 +34,7 @@ import { rebalanceRoles } from "@/server/members";
 import { settleRefunds } from "@/server/payments";
 import { admitWaiting, answersLeftThisWeek, cityNumbers, waitingPosition } from "@/server/places";
 
+import { makeAnswer, makeAnswerer } from "./factories";
 import { createTestDb } from "./test-db";
 
 /** A Sunday morning in Bengaluru, read from a clock that does not stop at whole minutes. */
@@ -379,6 +380,81 @@ describe("rolling the city on", () => {
     expect(await crowdedWeeks(db)).toEqual([]);
     expect(await mostAnswersOnAQuestion(db)).toBeLessThanOrEqual(ANSWERS_PER_QUESTION - 1);
   });
+});
+
+describe("rolling on after real members have filled a background question", () => {
+  it(
+    "leaves out the background answer that finds no place, and everything that would have followed from it",
+    async () => {
+      const meta = new Map((await db.select().from(appMeta)).map((row) => [row.key, row.value]));
+      const epoch = new Date(String(meta.get("world_epoch")));
+      const seed = Number(meta.get("world_seed"));
+      const done = await stepsDone(db);
+      const last = done + 20;
+      const stepOf = (at: Date) => Math.ceil((at.getTime() - epoch.getTime()) / (DEMO_STEP_HOURS * HOUR));
+      const ahead = simulateCity({ members: backgroundCity(epoch, seed).members, epoch, seed, steps: last });
+      const openedAt = new Map(ahead.questions.map((question) => [question.id, question.openedAt]));
+      const answerById = new Map(ahead.answers.map((answer) => [answer.id, answer]));
+
+      // A background answer still to come, to a question already asked, which its asker
+      // will read and introduce herself to in a later evening.
+      const planned = ahead.introductions
+        .map((introduction) => ({ introduction, answer: answerById.get(introduction.answerId) }))
+        .find(
+          ({ introduction, answer }) =>
+            answer !== undefined &&
+            stepOf(answer.createdAt) > done &&
+            stepOf(openedAt.get(answer.questionId) ?? answer.createdAt) < stepOf(answer.createdAt) &&
+            stepOf(introduction.createdAt) > stepOf(answer.createdAt) &&
+            stepOf(introduction.createdAt) < last,
+        );
+      if (!planned?.answer) throw new Error("The background plans no such answer in the next twenty evenings.");
+      const { introduction, answer } = planned;
+      const arrives = stepOf(answer.createdAt);
+
+      // The city reaches the evening before the answer is due. Then real members take every place left.
+      await rollCity(db, endOfStep(epoch, arrives - 1));
+      const onTheQuestion = () => db.$count(answers, eq(answers.questionId, answer.questionId));
+      for (let taken = await onTheQuestion(); taken < ANSWERS_PER_QUESTION; taken += 1) {
+        const visitor = await makeAnswerer(db, { name: `Visitor ${taken}` });
+        await makeAnswer(db, answer.questionId, visitor.id, { createdAt: endOfStep(epoch, arrives - 1) });
+      }
+
+      // The evening it was due, the question is full: it stays out, and the question keeps its eight.
+      expect(await rollCity(db, endOfStep(epoch, arrives))).toBe(1);
+      expect(await onTheQuestion()).toBe(ANSWERS_PER_QUESTION);
+      expect(await db.$count(answers, eq(answers.id, answer.id))).toBe(0);
+
+      // Later evenings would have brought her reading of it and her introduction. None of that is written,
+      // and the roll still goes through.
+      expect(await rollCity(db, endOfStep(epoch, last))).toBe(last - arrives);
+      expect(await db.$count(answers, eq(answers.id, answer.id))).toBe(0);
+      expect(await db.$count(introductions, eq(introductions.id, introduction.id))).toBe(0);
+      expect(await db.$count(messages, eq(messages.introductionId, introduction.id))).toBe(0);
+      expect(await db.$count(orders, eq(orders.introductionId, introduction.id))).toBe(0);
+      expect(
+        await db.$count(
+          profileViews,
+          and(
+            eq(profileViews.viewerId, introduction.askerId),
+            eq(profileViews.subjectId, introduction.answererId),
+            gte(profileViews.at, answer.createdAt),
+          ),
+        ),
+      ).toBe(0);
+      expect(await onTheQuestion()).toBe(ANSWERS_PER_QUESTION);
+
+      // Everything else those evenings planned elsewhere in the city is there.
+      const elsewhere = ahead.introductions.filter(
+        (row) => row.questionId !== answer.questionId && stepOf(row.createdAt) > done,
+      );
+      expect(elsewhere.length).toBeGreaterThan(0);
+      expect(await db.$count(introductions, inArray(introductions.id, elsewhere.map((row) => row.id)))).toBe(
+        elsewhere.length,
+      );
+    },
+    SEEDING_MS,
+  );
 });
 
 /** Every background row in the database is the simulation's row for this many steps, column for column. */

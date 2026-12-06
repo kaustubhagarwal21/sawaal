@@ -51,6 +51,7 @@ import {
   RESPONSE_WINDOW_HOURS,
   SAFETY_CARD_AFTER_MESSAGES,
   UNREAD_RETURN_DAYS,
+  WAIVER_YEAR_DAYS,
   WAIVERS_PER_YEAR,
   WEEK_DAYS,
 } from "@/config/rules";
@@ -214,9 +215,6 @@ const WITHDRAW_OFFER_AFTER: Hours = { min: 1, max: 48 };
 
 /** Share of later yeses on which he uses his yearly waiver, when he still has it. */
 const SHARE_USING_WAIVER = 0.15;
-
-/** The waiver is counted over a year, as in src/server/payments.ts. */
-const WAIVER_YEAR_DAYS = 365;
 
 // ------------------------------------------------------------- conversations
 

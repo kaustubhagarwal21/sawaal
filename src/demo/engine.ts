@@ -5,14 +5,14 @@ import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 
 import { DEMO_MODE, FOUNDER_KEY, demoEmail } from "@/config/demo";
 import type { AnswerTag } from "@/config/options";
-import { ANSWERS_PER_QUESTION, QUESTION_OPEN_DAYS, UNREAD_RETURN_DAYS, WEEK_DAYS } from "@/config/rules";
+import { ANSWERS_PER_QUESTION, QUESTION_OPEN_DAYS, WEEK_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, appMeta, blocks, introductions, members, messages, questions, users } from "@/db/schema";
 import { isEligible } from "@/lib/eligibility";
 import { stableHash } from "@/lib/fair-draw";
 import { tidy } from "@/lib/text-checks";
 import { addDays, addHours } from "@/lib/time";
-import { decideAnswer, passTheRest, replyToFollowup, returnUnreadSlots } from "@/server/answers";
+import { decideAnswer, passTheRest, questionFullNotice, replyToFollowup, returnUnreadSlots } from "@/server/answers";
 import { excludedByAvoidLists } from "@/server/avoid";
 import { sendMessage } from "@/server/chat";
 import { filtersOf } from "@/server/eligibility";
@@ -357,16 +357,7 @@ export async function writeNamedAnswer(
 
 /** The notice `submitAnswer` sends when the last place on a question is taken. */
 async function notifyQuestionFull(db: Db, question: QuestionRow, at: Date): Promise<void> {
-  await notify(db, {
-    toUserId: question.askerId,
-    subject: `Your question has all ${ANSWERS_PER_QUESTION} answers`,
-    body:
-      `Your question now has ${ANSWERS_PER_QUESTION} answers and is closed to new ones. ` +
-      "Read them whenever it suits you. Nothing is held against you if you wait: " +
-      `an answer you have not decided on after ${UNREAD_RETURN_DAYS} days simply goes back to its writer.`,
-    link: `/question/${question.id}`,
-    now: at,
-  });
+  await notify(db, { toUserId: question.askerId, ...questionFullNotice(question.id), now: at });
 }
 
 /**
@@ -774,7 +765,14 @@ async function namedAskersRepost(db: Db, cast: Cast, now: Date): Promise<void> {
  * demo was designed in: answers to real members' questions; the named
  * answerers' yes, messages and follow-up replies; the named askers' reading,
  * introductions and messages (Tanvi stays silent); background askers' passes;
- * the weekly questions; the product's own clock jobs; the background city.
+ * the weekly questions; the background city; the product's own clock jobs.
+ *
+ * The background city comes before the clock jobs. After a few quiet days its
+ * rows are days behind: an introduction he said yes to in an evening not yet
+ * written still looks unanswered, an answer read in one still looks unread.
+ * Run first, the jobs would end those as if nobody had acted and send notices
+ * about it to background members. Rolled first, the city is up to date, and
+ * the new questions it brings are counted when places are given out.
  */
 export async function runEngine(db: Db, now: Date): Promise<void> {
   const cast = await loadCast(db);
@@ -786,13 +784,13 @@ export async function runEngine(db: Db, now: Date): Promise<void> {
   await backgroundAskersPass(db, cast, now);
   await namedAskersRepost(db, cast, now);
 
+  await rollCity(db, now);
+
   await settleLapses(db, now);
   await settleRefunds(db, now);
   await returnUnreadSlots(db, now);
   await admitWaiting(db, DEMO_CITY, now);
   await rebalanceRoles(db, DEMO_CITY, now);
-
-  await rollCity(db, now);
 }
 
 // ============================================================== ensureDemo
