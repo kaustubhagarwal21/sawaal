@@ -338,7 +338,9 @@ describe("one evening of the demo", () => {
   it("has a named asker read a considered answer, keep it and introduce herself", async () => {
     const [answer] = await db.select().from(answers).where(eq(answers.id, rohitsAnswer));
     expect(answer.decision).toBe("introduce");
-    expect(answer.readAt?.getTime()).toBe(addHours(answer.createdAt, DEMO_PACE.namedReadAfterHours).getTime());
+    // She reads it hours after it was written; the keep and the introduction are dated at the run that makes them.
+    expect(answer.readAt?.getTime()).toBe(EVENING.getTime());
+    expect(answer.decidedAt?.getTime()).toBe(EVENING.getTime());
 
     const introduction = await introductionFor(rohitsAnswer);
     const persona = NAMED_ASKERS.find((one) => one.key === snehaKey);

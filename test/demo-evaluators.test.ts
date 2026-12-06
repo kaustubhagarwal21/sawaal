@@ -17,7 +17,7 @@ import { factsFromRow, findMember } from "@/server/facts";
 import { getIntroductionFor, myIntroductions, respondYes } from "@/server/introductions";
 import { pauseMembership, setPrivacyChoices } from "@/server/members";
 import { feeFor } from "@/server/payments";
-import { answersLeftThisWeek, waitingPosition } from "@/server/places";
+import { answersLeftThisWeek, cityNumbers, waitingPosition } from "@/server/places";
 import { getQuestionForAsker, myQuestions, postQuestion } from "@/server/questions";
 import { getReadout } from "@/server/readout";
 import { blockMember, reportMember } from "@/server/safety";
@@ -243,4 +243,36 @@ describe("restoring the evaluator personas", () => {
     },
     RESTORING_MS,
   );
+
+  it(
+    "leaves a waiting visitor waiting, however many places the personas' past questions seemed to make",
+    async () => {
+      const at = addHours(SEEDED_AT, 5);
+      const waiting = await makeAnswerer(db, { name: "Visitor waiting for a place", admittedAt: null, createdAt: at });
+      const queued = await waitingPosition(db, waiting.id);
+      expect(queued).not.toBeNull();
+
+      const later = addHours(at, 1);
+      await restoreEvaluators(db, later);
+
+      expect(await findMember(db, waiting.id)).toMatchObject({ admittedAt: null });
+      expect(await waitingPosition(db, waiting.id)).not.toBeNull();
+      await expectStartingStates(later);
+    },
+    RESTORING_MS,
+  );
+});
+
+describe("the week's questions that make places", () => {
+  it("are only those already asked by the moment of counting", async () => {
+    const at = addHours(SEEDED_AT, 7);
+    const askedAt = addHours(at, 2);
+    const before = await cityNumbers(db, DEMO_CITY, at);
+    const beforeThen = await cityNumbers(db, DEMO_CITY, askedAt);
+    const asker = await makeAsker(db, { name: "Visitor whose question is dated later" });
+    await makeQuestion(db, asker.id, { openedAt: askedAt });
+
+    expect((await cityNumbers(db, DEMO_CITY, at)).questionsThisWeek).toBe(before.questionsThisWeek);
+    expect((await cityNumbers(db, DEMO_CITY, askedAt)).questionsThisWeek).toBe(beforeThen.questionsThisWeek + 1);
+  });
 });

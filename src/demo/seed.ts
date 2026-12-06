@@ -1,11 +1,19 @@
 import "server-only";
 
-import { and, count, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
+import { and, count, eq, getTableColumns, gt, inArray, lte, sql, type SQL } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 
 import { DEMO_PASSWORD, FOUNDER_KEY, demoEmail } from "@/config/demo";
 import type { AnswerTag, Decision, ReportAction, ReportCategory, ReportStatus } from "@/config/options";
-import { ANSWERS_PER_QUESTION, DEMO_STEP_HOURS, NO_RESPONSE_LOCKOUT_DAYS, WEEK_DAYS } from "@/config/rules";
+import {
+  ANSWERS_PER_QUESTION,
+  DEMO_STEP_HOURS,
+  FAIR_DRAW_HOURS,
+  FAIR_DRAW_LOOKBACK_DAYS,
+  FAIR_DRAW_SIZE,
+  NO_RESPONSE_LOCKOUT_DAYS,
+  WEEK_DAYS,
+} from "@/config/rules";
 import { findCard } from "@/content/question-cards";
 import type { Db } from "@/db";
 import {
@@ -19,6 +27,7 @@ import {
   messages,
   orders,
   profileViews,
+  questionOffers,
   questions,
   reports,
   users,
@@ -26,10 +35,13 @@ import {
 import { ageFrom } from "@/lib/age";
 import { monogramAvatar } from "@/lib/avatar";
 import { defaultAgeRange, isEligible, type PersonFacts, type WhoMayAnswer } from "@/lib/eligibility";
-import { stableHash } from "@/lib/fair-draw";
+import { fairDraw, stableHash } from "@/lib/fair-draw";
 import { poolSide, rolesFor } from "@/lib/roles";
+import { addDays, addHours } from "@/lib/time";
 import { hashPassword } from "@/server/auth/passwords";
 import { CONSENT_ITEMS, NOTICE_VERSION } from "@/server/consents";
+import { eligibleAnswerers } from "@/server/eligibility";
+import { findMember } from "@/server/facts";
 import { subjectRefFor } from "@/server/safety";
 
 import { ANSWER_BANK } from "./answer-bank";
@@ -44,6 +56,7 @@ import {
   type AnswerRow,
   type IntroductionRow,
   type ProfileViewRow,
+  type QuestionRow,
   type WorldMember,
   type WorldRows,
 } from "./world";
@@ -104,6 +117,18 @@ const ANANYA_JOINED_DAYS_AGO = 2;
 
 /** The answerers still waiting signed up in the last two days before the background begins, a while apart, in the order they are listed. */
 const WAITING_SIGNED_UP_WITHIN_HOURS = 48;
+
+/**
+ * Askers go on joining while the city runs, as in any real pilot: about this
+ * share of the invented askers signed up during the weeks of background life,
+ * and the rest before it. Someone who joins to ask asks soon (see world.ts),
+ * so the founder's Books show a real share asking within a week of joining.
+ */
+const SHARE_OF_ASKERS_JOINING_LATER = 0.5;
+
+function joinsWhileTheCityRuns(key: string): boolean {
+  return (stableHash(`joins-later:${key}`) % 1000) / 1000 < SHARE_OF_ASKERS_JOINING_LATER;
+}
 
 /** How old each named asker's open question is, in days: staggered across the last week. */
 const NAMED_QUESTION_AGES_DAYS = [6.6, 5.9, 5.1, 4.3, 3.5, 2.7, 1.9, 1.1];
@@ -214,6 +239,8 @@ export async function seedCity(db: Db, now: Date): Promise<SeedResult> {
     await inChunks(plan.namedQuestions, (part) => tx.insert(questions).values(part));
     await inChunks(plan.namedAnswers, (part) => tx.insert(answers).values(part));
     await inChunks(plan.reports, (part) => tx.insert(reports).values(part));
+    // The named askers' questions are all past their first day (NAMED_QUESTION_AGES_DAYS).
+    await drawOffers(tx, plan.background.questions, now);
     await tx.insert(appMeta).values([
       { key: EPOCH_KEY, value: plan.epoch.toISOString(), updatedAt: now },
       { key: SEED_KEY, value: String(CITY_SEED), updatedAt: now },
@@ -256,14 +283,10 @@ export async function rollCity(db: Db, now: Date): Promise<number> {
   const before = simulateCity({ ...city, steps: world.stepsDone });
   const after = simulateCity({ ...city, steps: due });
   const rolledFrom = endOfStep(world.epoch, world.stepsDone);
-  const changes: WorldRows = {
-    ...differenceOf(before, after, rolledFrom),
-    // Every background order is written again, not only the changed ones. A
-    // clock job that ran before this roll may have refunded one that the
-    // simulation keeps (her reply was in a step not yet written), and that
-    // order would not otherwise change again. There are only a few.
-    orders: after.orders,
-  };
+  // The roll runs before the product's clock jobs (see runEngine), so they
+  // never act on a background that is behind; what they or anyone else
+  // really changed since is kept (see writeWorld and rowsThatStillFit).
+  const changes = differenceOf(before, after, rolledFrom);
 
   return db.transaction(async (tx) => {
     const claimed = await tx
@@ -275,6 +298,7 @@ export async function rollCity(db: Db, now: Date): Promise<number> {
 
     const fitting = await rowsThatStillFit(tx, changes, after, rolledFrom);
     await writeWorld(tx, fitting, { update: true });
+    await drawOffers(tx, fitting.questions, now);
 
     // A lapse in these steps locks its answerer out, as the server's own lapse
     // would. Only introductions in the database count: one left out never happened.
@@ -283,10 +307,11 @@ export async function rollCity(db: Db, now: Date): Promise<number> {
     const written = await storedIds(tx, introductions, theirs.map((introduction) => introduction.id));
     const lockouts = lockoutsFrom(theirs.filter((introduction) => written.has(introduction.id)), now);
     for (const answererId of touched) {
+      // A member who is no longer active (paused, or suspended by the founder) is left as he is.
       await tx
         .update(members)
         .set({ lockedOutUntil: lockouts.get(answererId) ?? null })
-        .where(eq(members.userId, answererId));
+        .where(and(eq(members.userId, answererId), eq(members.status, "active")));
     }
     return due - world.stepsDone;
   });
@@ -321,8 +346,15 @@ export function backgroundCity(
     const minutes = Math.round((index + 0.5) * apart);
     joinedAt.set(one.key, new Date(epoch.getTime() - WAITING_SIGNED_UP_WITHIN_HOURS * HOUR + minutes * MINUTE));
   });
+  // Askers who joined while the city ran, spread across its weeks, ending an hour before they end.
+  const history = BACKGROUND_STEPS * DEMO_STEP_HOURS * 60 - 2 * 60;
   for (const one of generated) {
     if (!one.admitted) continue;
+    if (one.role === "asker" && joinsWhileTheCityRuns(one.key)) {
+      const minutes = 60 + (stableHash(`joined-later:${one.key}`) % history);
+      joinedAt.set(one.key, new Date(epoch.getTime() + minutes * MINUTE));
+      continue;
+    }
     // On the day generate-city chose, at a time of day that differs from person to person.
     const minutes = 30 + (stableHash(`joined:${one.key}`) % 600);
     joinedAt.set(one.key, new Date(epoch.getTime() - one.joinedDaysAgo * DAY - minutes * MINUTE));
@@ -880,6 +912,10 @@ function differenceOf(before: WorldRows, after: WorldRows, beforeEnded: Date): W
  * and its order, and her look at his profile while she read it. Whether a row
  * was written by an earlier roll is read from the database, not from the
  * simulation, so a row left out once stays out in every later roll.
+ *
+ * The same goes for what has really moved on: a new answer from someone who
+ * is no longer active (he could not have written it), and a message or an
+ * order dated after its introduction really ended.
  */
 async function rowsThatStillFit(tx: Tx, changes: WorldRows, after: WorldRows, rolledFrom: Date): Promise<WorldRows> {
   const viewed = changes.profileViews.map(answerBeingRead(after));
@@ -889,25 +925,35 @@ async function rowsThatStillFit(tx: Tx, changes: WorldRows, after: WorldRows, ro
     ...viewed.flatMap((answerId) => answerId ?? []),
   ]);
   const arriving = changes.answers.filter((answer) => !stored.has(answer.id) && answer.createdAt > rolledFrom);
-  const admitted = await answersWithRoom(tx, arriving);
+  const active = await activeMembers(tx, arriving.map((answer) => answer.answererId));
+  const admitted = await answersWithRoom(
+    tx,
+    arriving.filter((answer) => active.has(answer.answererId)),
+  );
   const isWritten = (answerId: string) => stored.has(answerId) || admitted.has(answerId);
 
   const keptIntroductions = changes.introductions.filter((introduction) => isWritten(introduction.answerId));
-  const introductionsThere = await storedIds(
+  const endings = await storedEndings(
     tx,
-    introductions,
     [...changes.messages, ...changes.orders].flatMap((row) => row.introductionId ?? []),
   );
-  for (const introduction of keptIntroductions) introductionsThere.add(introduction.id);
-  const hasItsIntroduction = (introductionId: string | null) =>
-    introductionId === null || introductionsThere.has(introductionId);
+  for (const introduction of keptIntroductions) {
+    if (!endings.has(introduction.id)) endings.set(introduction.id, null);
+  }
+  // A row hangs from an introduction that is there, and is not dated after it really ended.
+  const fitsItsIntroduction = (introductionId: string | null, at: Date) => {
+    if (introductionId === null) return true;
+    if (!endings.has(introductionId)) return false;
+    const endedAt = endings.get(introductionId) ?? null;
+    return endedAt === null || at <= endedAt;
+  };
 
   return {
     questions: changes.questions,
     answers: changes.answers.filter((answer) => isWritten(answer.id)),
     introductions: keptIntroductions,
-    messages: changes.messages.filter((message) => hasItsIntroduction(message.introductionId)),
-    orders: changes.orders.filter((order) => hasItsIntroduction(order.introductionId)),
+    messages: changes.messages.filter((message) => fitsItsIntroduction(message.introductionId, message.createdAt)),
+    orders: changes.orders.filter((order) => fitsItsIntroduction(order.introductionId, order.createdAt)),
     profileViews: changes.profileViews.filter((_, index) => {
       const answerId = viewed[index];
       return answerId === undefined || isWritten(answerId);
@@ -967,6 +1013,73 @@ function answerBeingRead(rows: WorldRows): (view: ProfileViewRow) => string | un
   };
 }
 
+/**
+ * The fair draw for the questions among these that are still in their first
+ * hours at `now`, by the very rule a real question gets when it is posted
+ * (postQuestion): of everyone who may answer, the FAIR_DRAW_SIZE whose
+ * answers were read least in the lookback period before it opened. Without
+ * offers a question is hidden from every answerer until the draw's hours are
+ * over, which for a background question would mean its whole first day.
+ */
+async function drawOffers(tx: Tx, rows: readonly QuestionRow[], now: Date): Promise<void> {
+  for (const question of rows) {
+    if (question.status !== "open" || addHours(question.openedAt, FAIR_DRAW_HOURS) <= now) continue;
+    const asker = await findMember(tx, question.askerId);
+    if (!asker) continue;
+    const filters: WhoMayAnswer = {
+      minAge: question.minAge,
+      maxAge: question.maxAge,
+      intents: question.intents,
+      requireSharedLanguage: question.requireSharedLanguage,
+      requireSameHomeState: question.requireSameHomeState,
+    };
+    const candidates = await eligibleAnswerers(tx, asker, filters, question.openedAt);
+    const reads = await readsBefore(tx, question.openedAt);
+    const offered = fairDraw(
+      candidates.map((candidate) => ({ id: candidate.userId, recentReads: reads.get(candidate.userId) ?? 0 })),
+      question.id,
+      FAIR_DRAW_SIZE,
+    );
+    if (offered.length === 0) continue;
+    await tx
+      .insert(questionOffers)
+      .values(offered.map((memberId) => ({ questionId: question.id, memberId })))
+      .onConflictDoNothing();
+  }
+}
+
+/** For each member, how many of their answers were read in the fair draw's lookback period before this moment. */
+async function readsBefore(tx: Tx, at: Date): Promise<Map<string, number>> {
+  const rows = await tx
+    .select({ answererId: answers.answererId, n: count() })
+    .from(answers)
+    .where(and(gt(answers.readAt, addDays(at, -FAIR_DRAW_LOOKBACK_DAYS)), lte(answers.readAt, at)))
+    .groupBy(answers.answererId);
+  return new Map(rows.map((row) => [row.answererId, row.n]));
+}
+
+/** Which of these members are active and on show, as anyone who writes an answer must be. */
+async function activeMembers(tx: Tx, ids: readonly string[]): Promise<Set<string>> {
+  const wanted = [...new Set(ids)];
+  if (wanted.length === 0) return new Set();
+  const rows = await tx
+    .select({ userId: members.userId })
+    .from(members)
+    .where(and(inArray(members.userId, wanted), eq(members.status, "active"), eq(members.hiddenPendingReview, false)));
+  return new Set(rows.map((row) => row.userId));
+}
+
+/** For each of these introductions that is stored, when it ended (null while it has not). */
+async function storedEndings(tx: Tx, ids: readonly string[]): Promise<Map<string, Date | null>> {
+  const wanted = [...new Set(ids)];
+  if (wanted.length === 0) return new Map();
+  const rows = await tx
+    .select({ id: introductions.id, endedAt: introductions.endedAt })
+    .from(introductions)
+    .where(inArray(introductions.id, wanted));
+  return new Map(rows.map((row) => [row.id, row.endedAt]));
+}
+
 /** Which of these ids are rows of the table already. */
 async function storedIds(
   tx: Tx,
@@ -981,9 +1094,13 @@ async function storedIds(
 
 /**
  * Writes background rows in the order their foreign keys need. When rolling,
- * a row that is already there is overwritten: the simulation is the truth
- * about the background, so its latest state wins over anything a clock job
- * did to the same row in the meantime.
+ * a row that is already there is brought up to the simulation's latest
+ * state, with two exceptions where the database knows better: an
+ * introduction that has really ended (a block, a suspension, a withdrawal
+ * the simulation never planned) stays ended, and an order that has really
+ * been refunded (an upheld report) stays refunded. Their own ending and their
+ * own refund, which the simulation wrote in an earlier roll, are not
+ * exceptions: those rows go on following it, a "we met" for instance.
  */
 async function writeWorld(tx: Tx, rows: WorldRows, options: { update: boolean } = { update: false }): Promise<void> {
   const { update } = options;
@@ -998,12 +1115,22 @@ async function writeWorld(tx: Tx, rows: WorldRows, options: { update: boolean } 
   await inChunks(rows.introductions, (part) => {
     const insert = tx.insert(introductions).values(part);
     return update
-      ? insert.onConflictDoUpdate({ target: introductions.id, set: excludedValues(introductions, "id") })
+      ? insert.onConflictDoUpdate({
+          target: introductions.id,
+          set: excludedValues(introductions, "id"),
+          setWhere: sql`${introductions.endedAt} is null or (${introductions.status} = excluded.status and ${introductions.endedAt} = excluded.ended_at)`,
+        })
       : insert;
   });
   await inChunks(rows.orders, (part) => {
     const insert = tx.insert(orders).values(part);
-    return update ? insert.onConflictDoUpdate({ target: orders.id, set: excludedValues(orders, "id") }) : insert;
+    return update
+      ? insert.onConflictDoUpdate({
+          target: orders.id,
+          set: excludedValues(orders, "id"),
+          setWhere: sql`${orders.status} <> 'refunded' or ${orders.refundedAt} = excluded.refunded_at`,
+        })
+      : insert;
   });
   await inChunks(rows.messages, (part) => tx.insert(messages).values(part));
   await inChunks(rows.profileViews, (part) => tx.insert(profileViews).values(part));

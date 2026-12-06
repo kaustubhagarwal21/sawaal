@@ -390,11 +390,17 @@ describe("the product's rules, over every row", () => {
     expectNone(offenders);
   });
 
-  it("a background question never takes more than ANSWERS_PER_QUESTION - 1 answers", () => {
-    const offenders = [...answersByQuestion]
-      .filter(([, list]) => list.length > ANSWERS_PER_QUESTION - 1)
-      .map(([questionId, list]) => `question ${questionId} holds ${list.length} answers`);
+  it("a background question keeps a place free until its last step, and may fill only in that step", () => {
+    const offenders: string[] = [];
+    for (const [questionId, list] of answersByQuestion) {
+      const lastStep = t(question(questionId).openedAt) + QUESTION_OPEN_DAYS * DAY - DEMO_STEP_HOURS * HOUR;
+      const before = list.filter((row) => t(row.createdAt) <= lastStep).length;
+      if (before > ANSWERS_PER_QUESTION - 1) offenders.push(`question ${questionId} held ${before} answers before its last step`);
+      if (list.length > ANSWERS_PER_QUESTION) offenders.push(`question ${questionId} holds ${list.length} answers`);
+    }
     expectNone(offenders);
+    // Some do fill, in that last step.
+    expect([...answersByQuestion.values()].some((list) => list.length === ANSWERS_PER_QUESTION)).toBe(true);
   });
 
   it("every answer is one of the twelve written for its card, with that entry's pasted flag", () => {
@@ -787,8 +793,8 @@ describe("the totals the Board is counted from", () => {
       settled.reduce((sum, row) => sum + answersTo(row.id).length, 0),
       settled.length,
     );
-    expect(perQuestion).toBeGreaterThanOrEqual(4.5);
-    expect(perQuestion).toBeLessThanOrEqual(6.5);
+    expect(perQuestion).toBeGreaterThanOrEqual(5);
+    expect(perQuestion).toBeLessThanOrEqual(7.5);
 
     const weekOld = WORLD.answers.filter((row) => t(row.createdAt) <= END - 7 * DAY);
     expect(share(weekOld.filter((row) => row.decision !== null).length, weekOld.length)).toBeGreaterThanOrEqual(0.8);
@@ -805,7 +811,9 @@ describe("the totals the Board is counted from", () => {
     expect(median).toBeGreaterThanOrEqual(12);
     expect(median).toBeLessThanOrEqual(30);
 
-    expect(WORLD.orders.filter((row) => row.status === "refunded").length).toBeGreaterThanOrEqual(1);
+    // A fee is due only from a man's second yes, so a city's first weeks charge few; over eight, some come back.
+    const eightWeeks = simulateCity({ ...CITY, steps: 2 * STEPS });
+    expect(eightWeeks.orders.filter((row) => row.status === "refunded").length).toBeGreaterThanOrEqual(1);
     expect(WORLD.introductions.filter((row) => row.metAskerAt !== null || row.metAnswererAt !== null).length).toBeGreaterThanOrEqual(1);
   });
 });
@@ -828,6 +836,21 @@ describe("a city where some members join late", () => {
     expectNone(offenders);
     const lateAnswerers = rows.answers.filter((row) => joined(row.answererId) > EPOCH.getTime());
     expect(lateAnswerers.length).toBeGreaterThan(0);
+  });
+
+  it("has an asker who joins while it runs ask before anyone asking again, within a week of joining", () => {
+    const end = endOfStep(EPOCH, 28).getTime();
+    const firstAsked = new Map<string, number>();
+    for (const row of rows.questions) {
+      const earlier = firstAsked.get(row.askerId);
+      if (earlier === undefined || t(row.openedAt) < earlier) firstAsked.set(row.askerId, t(row.openedAt));
+    }
+    const newcomers = late.filter(
+      (one) => one.role === "asker" && t(one.joinedAt) > EPOCH.getTime() && t(one.joinedAt) <= end - WEEK_DAYS * DAY,
+    );
+    expect(newcomers.length).toBeGreaterThan(0);
+    const slow = newcomers.filter((one) => (firstAsked.get(one.id) ?? Infinity) > t(one.joinedAt) + WEEK_DAYS * DAY);
+    expectNone(slow.map((one) => `asker ${one.id} did not ask within a week of joining`));
   });
 
   it("runs with a step length other than the demo clock's, and stays repeatable", () => {

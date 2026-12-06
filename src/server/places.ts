@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, count, eq, gt, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, count, eq, gt, isNotNull, isNull, lte } from "drizzle-orm";
 
 import { WEEK_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
@@ -44,10 +44,13 @@ export async function cityNumbers(db: Db, city: string, now: Date): Promise<City
     .select({ n: count() })
     .from(members)
     .where(and(active, eq(members.canAnswer, true), isNull(members.admittedAt)));
+  // Only questions already asked by `now` count. The demo writes a persona's
+  // history through postQuestion dated in the past, and a question dated
+  // after that moment must not make room for anyone then.
   const [asked] = await db
     .select({ n: count() })
     .from(questions)
-    .where(and(eq(questions.city, city), gt(questions.openedAt, weekAgo)));
+    .where(and(eq(questions.city, city), gt(questions.openedAt, weekAgo), lte(questions.openedAt, now)));
 
   const capacity = cityCapacity(asked.n);
   return {

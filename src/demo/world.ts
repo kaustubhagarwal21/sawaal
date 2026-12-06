@@ -85,7 +85,12 @@ const SHARE_SHOWING_LANGUAGES = 1 / 3;
 
 // ----------------------------------------------------------------- answering
 
-/** One place on every background question is always left free for a real member. */
+/**
+ * One place on every background question is left free for a real member
+ * while the question is open, until its last step before it closes: an
+ * answerer who comes to it then may take that last place, as one would in
+ * life, so that some questions fill.
+ */
 const MAX_BACKGROUND_ANSWERS = ANSWERS_PER_QUESTION - 1;
 
 /** In a city with a queue for places, every answerer's weekly allowance is the smallest there is. */
@@ -111,13 +116,16 @@ const KEENNESS: Record<Writer, number> = { standout: 40, keen: 8, occasional: 1 
 /** How strongly each kind's answers draw a reader, on top of what the answer itself says. */
 const WRITER_PULL: Record<Writer, number> = { standout: 20, keen: 1, occasional: 1 };
 
-/** How many answers a background question sets out to attract: about 5.5 on average. */
+/**
+ * How many answers a background question sets out to attract in its first
+ * days: about 6 on average. With so many more answerers than askers most
+ * questions come close to full, and some fill in their last step.
+ */
 const ANSWER_COUNTS: readonly (readonly [number, number])[] = [
-  [3, 6],
-  [4, 14],
-  [5, 24],
+  [4, 10],
+  [5, 20],
   [6, 30],
-  [7, 26],
+  [7, 40],
 ];
 
 /** When answers arrive after a question opens: most within the first two days. */
@@ -126,6 +134,9 @@ const ANSWER_ARRIVAL: readonly (readonly [Hours, number])[] = [
   [{ min: 24, max: 48 }, 23],
   [{ min: 48, max: 120 }, 13],
 ];
+
+/** Share of questions to which one more answerer comes in the last step before they close. */
+const SHARE_WITH_A_LAST_ARRIVAL = 0.75;
 
 // ------------------------------------------------------------------- reading
 
@@ -514,6 +525,8 @@ type City = {
   random: Random;
   /** The moment of the entry being carried out. */
   now: Ms;
+  /** The length of one step of the simulation. */
+  stepLength: Ms;
   diary: Diary;
   idsGiven: Set<string>;
   askers: Asker[];
@@ -535,7 +548,7 @@ type City = {
 export function simulateCity(input: CityInput): WorldRows {
   const stepLength = (input.stepHours ?? DEMO_STEP_HOURS) * HOUR;
   const epoch = input.epoch.getTime();
-  const city = startCity(input.members, input.seed);
+  const city = startCity(input.members, input.seed, stepLength);
 
   for (let step = 1; step <= input.steps; step += 1) {
     const start = epoch + (step - 1) * stepLength;
@@ -604,7 +617,7 @@ export function uuidFrom(random: Random): string {
  * generator of its own (step 0), drawn in the order the members are listed,
  * so it is the same however many steps are run.
  */
-function startCity(members: readonly WorldMember[], seed: number): City {
+function startCity(members: readonly WorldMember[], seed: number, stepLength: Ms): City {
   const kinds = createRandom(stepSeed(seed, 0));
   const askers: Asker[] = [];
   const answerers: Answerer[] = [];
@@ -630,6 +643,7 @@ function startCity(members: readonly WorldMember[], seed: number): City {
   return {
     random: createRandom(0),
     now: 0,
+    stepLength,
     diary: new Diary(),
     idsGiven: new Set(),
     askers,
@@ -770,19 +784,36 @@ function openQuestion(city: City): void {
     });
     question.arrivalsDue += 1;
   }
+  // Someone comes to it in its last step, and may take the place kept free all week.
+  if (city.random.chance(SHARE_WITH_A_LAST_ARRIVAL)) {
+    const minutesInStep = Math.floor(city.stepLength / MINUTE);
+    plan(city, lastStepStarts(city, question) + city.random.int(1, minutesInStep - 1) * MINUTE, {
+      kind: "answer_arrives",
+      question,
+    });
+    question.arrivalsDue += 1;
+  }
+}
+
+/** The start of a question's last step before it stops taking answers: from then on its last place may be taken. */
+function lastStepStarts(city: City, question: Question): Ms {
+  return question.openedAt + QUESTION_OPEN_DAYS * DAY - city.stepLength;
 }
 
 /**
- * Asking is shared out. Of the askers free to ask, the one who has waited
- * longest since her last question (or since joining, if she has never asked)
+ * Asking is shared out. Someone who has joined and not asked yet goes first:
+ * she joined to ask, so she asks soon. Otherwise, of the askers free to ask,
+ * the one who has waited longest since her last question (or since joining)
  * goes next.
  */
 function nextAsker(city: City): Asker | null {
   const free = city.askers.filter((asker) => asker.joinedAt <= city.now && isFreeToAsk(asker, city.now));
   if (free.length === 0) return null;
+  const newcomers = free.filter((asker) => asker.lastAskedAt === null);
+  const turn = newcomers.length > 0 ? newcomers : free;
   const waitingSince = (asker: Asker) => asker.lastAskedAt ?? asker.joinedAt;
-  const longest = Math.min(...free.map(waitingSince));
-  return city.random.pick(free.filter((asker) => waitingSince(asker) === longest));
+  const longest = Math.min(...turn.map(waitingSince));
+  return city.random.pick(turn.filter((asker) => waitingSince(asker) === longest));
 }
 
 /**
@@ -818,7 +849,8 @@ function isAcceptingAnswers(question: Question, now: Ms): boolean {
 
 function writeAnswer(city: City, question: Question): void {
   question.arrivalsDue -= 1;
-  if (!isAcceptingAnswers(question, city.now) || question.answers.length >= MAX_BACKGROUND_ANSWERS) return;
+  const places = city.now > lastStepStarts(city, question) ? ANSWERS_PER_QUESTION : MAX_BACKGROUND_ANSWERS;
+  if (!isAcceptingAnswers(question, city.now) || question.answers.length >= places) return;
   const answerer = chooseAnswerer(city, question);
   if (answerer === null) return;
 

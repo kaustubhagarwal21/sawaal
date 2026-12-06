@@ -1,10 +1,18 @@
-import { and, asc, eq, gte, inArray, notInArray } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lte, notInArray } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { DEMO_PASSWORD, FOUNDER_KEY, demoEmail } from "@/config/demo";
 import { CITIES } from "@/config/options";
-import { ANSWERS_PER_QUESTION, DEMO_STEP_HOURS, REPORT_PERIODS_DAYS, WEEK_DAYS } from "@/config/rules";
+import {
+  ANSWERS_PER_QUESTION,
+  DEMO_STEP_HOURS,
+  FAIR_DRAW_HOURS,
+  FAIR_DRAW_SIZE,
+  QUESTION_OPEN_DAYS,
+  REPORT_PERIODS_DAYS,
+  WEEK_DAYS,
+} from "@/config/rules";
 import type { Db } from "@/db";
 import {
   answers,
@@ -17,6 +25,7 @@ import {
   messages,
   orders,
   profileViews,
+  questionOffers,
   questions,
   reports,
   users,
@@ -25,13 +34,13 @@ import { EVALUATORS, NAMED_ANSWERERS, NAMED_ASKERS } from "@/demo/personas";
 import { backgroundCity, isSeeded, rollCity, seedCity } from "@/demo/seed";
 import { endOfStep, simulateCity } from "@/demo/world";
 import { cityCapacity } from "@/lib/allowance";
-import { returnUnreadSlots } from "@/server/answers";
 import { verifyPassword } from "@/server/auth/passwords";
 import { getBoard, periodStats } from "@/server/board";
+import { getBooks } from "@/server/books";
 import { CONSENT_ITEMS, missingRequiredConsents } from "@/server/consents";
-import { settleLapses } from "@/server/introductions";
+import { eligibleAnswerers, filtersOf } from "@/server/eligibility";
+import { findMember } from "@/server/facts";
 import { rebalanceRoles } from "@/server/members";
-import { settleRefunds } from "@/server/payments";
 import { admitWaiting, answersLeftThisWeek, cityNumbers, waitingPosition } from "@/server/places";
 
 import { makeAnswer, makeAnswerer } from "./factories";
@@ -137,6 +146,25 @@ async function mostAnswersOnAQuestion(on: Db): Promise<number> {
   const perQuestion = new Map<string, number>();
   for (const row of rows) perQuestion.set(row.questionId, (perQuestion.get(row.questionId) ?? 0) + 1);
   return Math.max(...perQuestion.values());
+}
+
+/**
+ * Background questions that took more than ANSWERS_PER_QUESTION - 1 answers
+ * before their last step: until then each keeps a place free for a real member.
+ */
+async function placesNotKeptFree(on: Db): Promise<string[]> {
+  const asked = await on
+    .select({ id: questions.id, openedAt: questions.openedAt })
+    .from(questions)
+    .where(notInArray(questions.askerId, handWrittenIds));
+  const written = await on.select({ questionId: answers.questionId, createdAt: answers.createdAt }).from(answers);
+  const offenders: string[] = [];
+  for (const question of asked) {
+    const lastStep = question.openedAt.getTime() + QUESTION_OPEN_DAYS * DAY - DEMO_STEP_HOURS * HOUR;
+    const early = written.filter((row) => row.questionId === question.id && row.createdAt.getTime() <= lastStep).length;
+    if (early > ANSWERS_PER_QUESTION - 1) offenders.push(`${question.id} held ${early} answers before its last step`);
+  }
+  return offenders;
 }
 
 /**
@@ -298,9 +326,20 @@ describe("seeding the demo city", () => {
     expect(await db.$count(introductions, inArray(introductions.answererId, ids))).toBe(0);
   });
 
-  it("never lets an invented answerer write twice in a week, or a question hold more than seven answers", async () => {
+  it("never lets an invented answerer write twice in a week, or a question take its last place before its last step", async () => {
     expect(await crowdedWeeks(db)).toEqual([]);
-    expect(await mostAnswersOnAQuestion(db)).toBeLessThanOrEqual(ANSWERS_PER_QUESTION - 1);
+    expect(await placesNotKeptFree(db)).toEqual([]);
+    expect(await mostAnswersOnAQuestion(db)).toBeLessThanOrEqual(ANSWERS_PER_QUESTION);
+  });
+
+  it("gives the founder's Books realistic shares of askers asking soon after joining and of questions that filled", async () => {
+    const books = await getBooks(db, idOf(FOUNDER_KEY), CITY, NOW);
+    if (!books.ok) throw new Error(books.message);
+    const value = (id: string) => books.measures.find((measure) => measure.id === id)?.value ?? null;
+    expect(value("asked_soon_after_joining")).toBeGreaterThanOrEqual(0.25);
+    expect(value("asked_soon_after_joining")).toBeLessThanOrEqual(0.75);
+    expect(value("questions_filled")).toBeGreaterThanOrEqual(0.1);
+    expect(value("questions_filled")).toBeLessThanOrEqual(0.7);
   });
 
   it("files a few reports in different states for the moderation queue", async () => {
@@ -341,7 +380,40 @@ describe("seeding the demo city", () => {
     expect(again.seeded).toBe(false);
     expect(await fingerprint(db)).toEqual(before);
   });
+
+  it("offers each background question in its first day to the fair draw's answerers, as a real question is offered", async () => {
+    const young = await youngBackgroundQuestions(NOW);
+    expect(young.length).toBeGreaterThan(0);
+    for (const question of young) {
+      const asker = await findMember(db, question.askerId);
+      if (!asker) throw new Error("A background question has no asker.");
+      const eligible = new Set(
+        (await eligibleAnswerers(db, asker, filtersOf(question), question.openedAt)).map((member) => member.userId),
+      );
+      const offered = await db
+        .select({ memberId: questionOffers.memberId })
+        .from(questionOffers)
+        .where(eq(questionOffers.questionId, question.id));
+      expect(offered.length).toBe(Math.min(FAIR_DRAW_SIZE, eligible.size));
+      expect(offered.every((offer) => eligible.has(offer.memberId))).toBe(true);
+    }
+  });
 });
+
+/** Background questions still in the fair draw's first hours at this moment. */
+async function youngBackgroundQuestions(at: Date) {
+  return db
+    .select()
+    .from(questions)
+    .where(
+      and(
+        notInArray(questions.askerId, handWrittenIds),
+        eq(questions.status, "open"),
+        gt(questions.openedAt, new Date(at.getTime() - FAIR_DRAW_HOURS * HOUR)),
+        lte(questions.openedAt, at),
+      ),
+    );
+}
 
 describe("rolling the city on", () => {
   it("applies the one step due after twelve hours, and nothing on a repeat call", async () => {
@@ -362,23 +434,89 @@ describe("rolling the city on", () => {
     expect(await fingerprint(db)).toEqual(before);
   });
 
+  it("gives the background questions it brings, while in their first day, the fair draw's offers", async () => {
+    const young = await youngBackgroundQuestions(new Date(NOW.getTime() + 48 * HOUR));
+    expect(young.length).toBeGreaterThan(0);
+    for (const question of young) {
+      expect(await db.$count(questionOffers, eq(questionOffers.questionId, question.id))).toBeGreaterThan(0);
+    }
+  });
+
   it("leaves exactly the simulation's background rows behind", async () => {
     await expectBackgroundAsSimulated(STEPS_AT_SEED + 4);
   });
 
-  it("puts right what the clock jobs did to the background while it was days behind", async () => {
-    // Nobody visits for ten days; then the product's own clock jobs run before the city catches up.
+  it("never overwrites what has really moved on: a refunded order, an ended introduction, a member no longer active", async () => {
+    const meta = new Map((await db.select().from(appMeta)).map((row) => [row.key, row.value]));
+    const epoch = new Date(String(meta.get("world_epoch")));
+    const seed = Number(meta.get("world_seed"));
+    const done = await stepsDone(db);
+    const from = endOfStep(epoch, done);
     const later = new Date(NOW.getTime() + 12 * DAY);
-    await settleLapses(db, later);
-    await settleRefunds(db, later);
-    await returnUnreadSlots(db, later);
+    const people = backgroundCity(epoch, seed).members;
+    const ahead = simulateCity({ members: people, epoch, seed, steps: done + 20 });
+    // Further still, to pick an answer that nothing in the evenings after it hangs from.
+    const further = simulateCity({ members: people, epoch, seed, steps: done + 40 });
+    const aheadOrder = new Map(ahead.orders.map((row) => [row.id, row]));
+    const aheadIntroduction = new Map(ahead.introductions.map((row) => [row.id, row]));
+
+    // An order the simulation keeps paid through these evenings, refunded now after an upheld report.
+    const [order] = (await db.select().from(orders).where(eq(orders.status, "paid"))).filter(
+      (row) => aheadOrder.get(row.id)?.status === "paid",
+    );
+    await db
+      .update(orders)
+      .set({ status: "refunded", refundedAt: from, refundReason: "An upheld report." })
+      .where(eq(orders.id, order.id));
+
+    // A conversation the simulation keeps open, which she withdraws from now.
+    const [talking] = (await db.select().from(introductions).where(eq(introductions.status, "open"))).filter(
+      (row) => aheadIntroduction.get(row.id)?.status === "open",
+    );
+    await db
+      .update(introductions)
+      .set({ status: "withdrawn", endedAt: from, endedBy: talking.askerId })
+      .where(eq(introductions.id, talking.id));
+
+    // An answerer the simulation has writing again in these evenings (an answer no introduction
+    // ever hangs from), and one whose introduction lapses in them: both suspended now.
+    const introduced = new Set(further.introductions.map((row) => row.answerId));
+    const planned = ahead.answers.find(
+      (row) => row.createdAt > from && !introduced.has(row.id) && row.answererId !== talking.answererId,
+    );
+    const lapsing = ahead.introductions.find(
+      (row) => row.status === "lapsed" && row.endedAt !== null && row.endedAt > from && row.answererId !== planned?.answererId,
+    );
+    if (!planned || !lapsing) throw new Error("The background plans no such answer or lapse in the next twenty evenings.");
+    const suspended = [planned.answererId, lapsing.answererId];
+    await db.update(members).set({ status: "suspended" }).where(inArray(members.userId, suspended));
+    const [lapser] = await db.select().from(members).where(eq(members.userId, lapsing.answererId));
+
     expect(await rollCity(db, later)).toBe(20);
-    await expectBackgroundAsSimulated(STEPS_AT_SEED + 24);
+
+    expect(await db.select().from(orders).where(eq(orders.id, order.id))).toMatchObject([
+      { status: "refunded", refundReason: "An upheld report." },
+    ]);
+    const [ended] = await db.select().from(introductions).where(eq(introductions.id, talking.id));
+    expect(ended).toMatchObject({ status: "withdrawn", endedAt: from });
+    const afterwards = await db.$count(
+      messages,
+      and(eq(messages.introductionId, talking.id), gt(messages.createdAt, from)),
+    );
+    expect(afterwards).toBe(0);
+    expect(await db.$count(answers, eq(answers.id, planned.id))).toBe(0);
+    expect(await db.select().from(members).where(eq(members.userId, lapsing.answererId))).toMatchObject([
+      { status: "suspended", lockedOutUntil: lapser.lockedOutUntil },
+    ]);
+
+    // They are back for the evenings that follow.
+    await db.update(members).set({ status: "active" }).where(inArray(members.userId, suspended));
   });
 
-  it("still keeps every invented answerer to one answer a week", async () => {
+  it("still keeps every invented answerer to one answer a week, and a place free on every question until its last step", async () => {
     expect(await crowdedWeeks(db)).toEqual([]);
-    expect(await mostAnswersOnAQuestion(db)).toBeLessThanOrEqual(ANSWERS_PER_QUESTION - 1);
+    expect(await placesNotKeptFree(db)).toEqual([]);
+    expect(await mostAnswersOnAQuestion(db)).toBeLessThanOrEqual(ANSWERS_PER_QUESTION);
   });
 });
 

@@ -632,8 +632,9 @@ async function placesNow(tx: Db): Promise<Map<string, Date | null>> {
 
 /**
  * The places, by the rule: the first `capacity` answerers by sign-up order
- * have one and the rest wait. Visitors keep whatever they have; Rohit and
- * Imran always have a place, Vikram never. Then Vikram is put about twelfth.
+ * have one and the rest wait. Visitors are put back to the places they had
+ * before the restore; Rohit and Imran always have a place, Vikram never. Then
+ * Vikram is put about twelfth.
  *
  * Posting the evaluators' past questions admits people at those past
  * moments, so the places are worked out again here at `now`. A place held
@@ -650,7 +651,15 @@ async function restoreQueue(tx: Db, cast: Cast, before: Map<string, Date | null>
     .innerJoin(users, eq(users.id, members.userId))
     .where(and(eq(members.city, DEMO_CITY), eq(members.status, "active"), eq(members.canAnswer, true)))
     .orderBy(asc(members.createdAt), asc(members.userId));
-  const visitorsAdmitted = answerersInCity.filter((row) => !row.isDemo && row.admittedAt !== null).length;
+
+  // A visitor's place is his own: a restore neither gives him one nor takes one away.
+  const visitors = answerersInCity.filter((row) => !row.isDemo);
+  for (const visitor of visitors) {
+    const had = before.get(visitor.userId) ?? null;
+    if ((visitor.admittedAt?.getTime() ?? null) === (had?.getTime() ?? null)) continue;
+    await tx.update(members).set({ admittedAt: had }).where(eq(members.userId, visitor.userId));
+  }
+  const visitorsAdmitted = visitors.filter((row) => (before.get(row.userId) ?? null) !== null).length;
 
   let room = Math.max(0, capacity - visitorsAdmitted) - alwaysAdmitted.size;
   const admit: string[] = [];

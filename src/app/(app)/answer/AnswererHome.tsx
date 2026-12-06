@@ -213,8 +213,41 @@ function WaitingForAPlace({
   );
 }
 
-/** The questions he may answer now, each with its stub, the places left and when it closes. */
+/** How many open questions are listed before the rest are folded away: enough to choose from, short enough for a phone. */
+export const OPEN_QUESTIONS_SHOWN = 6;
+
+/**
+ * The open questions in the order they are offered: the fewest answers so
+ * far first, so that every question fills, and among those the one closing
+ * soonest. The first few are listed; the rest wait behind "Show all".
+ */
+export function splitOpenQuestions(questions: readonly OpenQuestion[]): { shown: OpenQuestion[]; folded: OpenQuestion[] } {
+  const ordered = [...questions].sort(
+    (a, b) => a.answersSoFar - b.answersSoFar || closesOn(a.openedAt).getTime() - closesOn(b.openedAt).getTime(),
+  );
+  return { shown: ordered.slice(0, OPEN_QUESTIONS_SHOWN), folded: ordered.slice(OPEN_QUESTIONS_SHOWN) };
+}
+
+/** The questions he may answer now: the first few, then all the others behind a disclosure. */
 function OpenQuestions({ questions }: { questions: OpenQuestion[] }) {
+  const { shown, folded } = splitOpenQuestions(questions);
+  return (
+    <>
+      <QuestionList questions={shown} />
+      {folded.length > 0 ? (
+        <details className="mt-3">
+          <summary className="link min-h-11 cursor-pointer py-2.5 text-[0.9375rem]">
+            Show all {questions.length} open questions
+          </summary>
+          <QuestionList questions={folded} />
+        </details>
+      ) : null}
+    </>
+  );
+}
+
+/** Each question with its stub, the places left and when it closes. */
+function QuestionList({ questions }: { questions: OpenQuestion[] }) {
   return (
     <Sheet>
       <ul className="divide-y divide-rule">
