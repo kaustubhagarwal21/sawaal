@@ -1,0 +1,918 @@
+import "server-only";
+
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, max, notInArray, or } from "drizzle-orm";
+import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
+
+import { DEMO_MODE, FOUNDER_KEY, demoEmail } from "@/config/demo";
+import type { AnswerTag } from "@/config/options";
+import { ANSWERS_PER_QUESTION, QUESTION_OPEN_DAYS, UNREAD_RETURN_DAYS, WEEK_DAYS } from "@/config/rules";
+import type { Db } from "@/db";
+import { answers, appMeta, blocks, introductions, members, messages, questions, users } from "@/db/schema";
+import { isEligible } from "@/lib/eligibility";
+import { stableHash } from "@/lib/fair-draw";
+import { tidy } from "@/lib/text-checks";
+import { addDays, addHours } from "@/lib/time";
+import { decideAnswer, passTheRest, replyToFollowup, returnUnreadSlots } from "@/server/answers";
+import { excludedByAvoidLists } from "@/server/avoid";
+import { sendMessage } from "@/server/chat";
+import { filtersOf } from "@/server/eligibility";
+import { factsFromRow, type MemberRow } from "@/server/facts";
+import { DEFAULT_OPENING_LINE, introduce, respondYes, settleLapses } from "@/server/introductions";
+import { rebalanceRoles } from "@/server/members";
+import { notify, recordEvent } from "@/server/notices";
+import { settleRefunds } from "@/server/payments";
+import { admitWaiting } from "@/server/places";
+import { postQuestion } from "@/server/questions";
+import { recordProfileView } from "@/server/visibility";
+
+import { ANSWER_BANK, CARD_KEYWORDS, STOCK_ANSWERS } from "./answer-bank";
+import { ANSWERER_CHAT, ASKER_CHAT, CONSIDERED_ANSWER_HINTS } from "./chat-lines";
+import { EVALUATORS, NAMED_ANSWERERS, NAMED_ASKERS, type AskerPersona } from "./personas";
+import { isSeeded, rollCity, seedCity } from "./seed";
+
+/**
+ * The demo engine: what makes the hand-written personas act.
+ *
+ * An evaluator tries the app alone, so whatever she does as a real member has
+ * to be met by someone. The engine looks at the database and the app's clock
+ * and does whatever the personas would have done by now: answers to her
+ * question, a yes to her introduction, a reply in a conversation, a read of
+ * his answer. Each action is dated at the moment it was due, never later than
+ * now, and each one changes the state that made it due, so a second run at
+ * the same moment finds nothing left to do.
+ *
+ * A "real member" is an evaluator persona or an account a visitor created.
+ * Background members and named personas never act towards each other here;
+ * the background city has its own simulation (see world.ts and seed.ts).
+ *
+ * Every act goes through the product's own server functions, so the rules
+ * stay enforced. The one exception is a named answerer's answer, which is
+ * inserted directly: he would otherwise run out of his weekly allowance after
+ * one evaluator's question. It still respects her filters, blocks and lists.
+ */
+
+/** The demo city. Every persona lives here. */
+export const DEMO_CITY = "bengaluru";
+
+/** The app_meta key holding the app time of the last restore of the evaluator personas. */
+export const RESTORED_META_KEY = "demo_restored_at";
+
+/**
+ * The personas' pace. These are demonstration timings, not product rules:
+ * quick enough that an evaluator sees a reply within minutes, slow enough to
+ * read as people. Each is measured from the moment that prompts it. The
+ * restored evaluator states (evaluators.ts) are dated with the same pace, as
+ * if the engine had produced them.
+ */
+export const DEMO_PACE = {
+  /** Minutes after a real member posts at which the named answerers' answers arrive, one each. */
+  answerOffsetsMinutes: [1, 3, 8, 20, 45, 120, 300, 540],
+  /** A named answerer says yes this many minutes after a real asker introduces herself... */
+  yesAfterMinutes: 5,
+  /** ...writes his first message this many minutes after his yes... */
+  answererFirstLineAfterMinutes: 2,
+  /** ...and each later one this many minutes after her latest message. */
+  answererReplyAfterMinutes: 3,
+  /** He replies to a follow-up question this many minutes after it was asked. */
+  followupReplyAfterMinutes: 45,
+  /** A named asker reads a real member's answer this many hours after it was written... */
+  namedReadAfterHours: 3,
+  /** ...and, having kept a considered one, introduces herself this many minutes later. */
+  introduceAfterMinutes: 10,
+  /** Her first message comes this many minutes after his yes... */
+  askerFirstLineAfterMinutes: 5,
+  /** ...and each later one this many minutes after his latest. */
+  askerReplyAfterMinutes: 4,
+  /** A background asker reads, and passes, a real member's answer this many hours after it was written. */
+  backgroundReadAfterHours: 6,
+} as const;
+
+/** Missed weeks a named asker catches up on in one run, so that one run stays short after a long gap. */
+const REPOSTS_PER_RUN = 3;
+
+/** A named asker counts an answer as considered only from this length (see `isConsideredAnswer`). */
+const CONSIDERED_MIN_CHARS = 100;
+
+export function addMinutes(date: Date, minutes: number): Date {
+  return new Date(date.getTime() + minutes * 60_000);
+}
+
+// ================================================================== the cast
+
+/** The hand-written accounts, found by their demo email addresses. */
+export type Cast = {
+  /** Persona key to user id. */
+  evaluators: Map<string, string>;
+  namedAnswerers: Map<string, string>;
+  namedAskers: Map<string, string>;
+  /** Every hand-written account, the founder included. Any other demo account is a background member. */
+  handWritten: Set<string>;
+};
+
+export async function loadCast(db: Db): Promise<Cast> {
+  const keys = [...EVALUATORS, ...NAMED_ANSWERERS, ...NAMED_ASKERS].map((persona) => persona.key);
+  const rows = await db
+    .select({ id: users.id, email: users.email })
+    .from(users)
+    .where(and(inArray(users.email, [...keys, FOUNDER_KEY].map(demoEmail)), eq(users.isDemo, true)));
+  const idByEmail = new Map(rows.map((row) => [row.email, row.id]));
+  const pick = (list: readonly { key: string }[]) => {
+    const found = new Map<string, string>();
+    for (const persona of list) {
+      const id = idByEmail.get(demoEmail(persona.key));
+      if (id) found.set(persona.key, id);
+    }
+    return found;
+  };
+  return {
+    evaluators: pick(EVALUATORS),
+    namedAnswerers: pick(NAMED_ANSWERERS),
+    namedAskers: pick(NAMED_ASKERS),
+    handWritten: new Set(rows.map((row) => row.id)),
+  };
+}
+
+function keyOf(map: Map<string, string>, userId: string): string | undefined {
+  for (const [key, id] of map) if (id === userId) return key;
+  return undefined;
+}
+
+/** True for an evaluator persona or a visitor's own account: the people the personas respond to. */
+function isRealMember(id: AnyPgColumn, isDemo: AnyPgColumn, cast: Cast) {
+  return or(eq(isDemo, false), inArray(id, [...cast.evaluators.values()]));
+}
+
+// =================================================== what the answerers write
+
+/** Where a question's demo answers come from: the bank for one card, or each man's all-purpose answer. */
+export type AnswerSource = { kind: "card"; cardId: string } | { kind: "stock" };
+
+/**
+ * The card a question in her own words is nearest to: the one whose keywords
+ * appear most often among its words, the first card on a tie. Null when no
+ * keyword appears at all, and then each man gives his all-purpose answer,
+ * which says plainly that he cannot answer a question he has not seen.
+ */
+export function nearestCard(text: string): string | null {
+  const words = new Set(text.toLowerCase().split(/[^a-z]+/).filter(Boolean));
+  let best: string | null = null;
+  let bestHits = 0;
+  for (const [cardId, keywords] of Object.entries(CARD_KEYWORDS)) {
+    const hits = keywords.filter((keyword) => words.has(keyword)).length;
+    if (hits > bestHits) {
+      best = cardId;
+      bestHits = hits;
+    }
+  }
+  return best;
+}
+
+export function answerSourceFor(question: { cardId: string | null; text: string }): AnswerSource {
+  if (question.cardId !== null && ANSWER_BANK[question.cardId]) return { kind: "card", cardId: question.cardId };
+  const nearest = nearestCard(question.text);
+  return nearest === null ? { kind: "stock" } : { kind: "card", cardId: nearest };
+}
+
+/** What one named answerer writes to a question from this source, and what he says if asked a follow-up. */
+export function namedAnswerFor(
+  source: AnswerSource,
+  key: string,
+): { text: string; pasted: boolean; quality: AnswerTag | null; more: string } | null {
+  if (source.kind === "card") {
+    const banked = ANSWER_BANK[source.cardId]?.[key];
+    return banked ? { text: banked.text, pasted: banked.pasted === true, quality: banked.quality, more: banked.more } : null;
+  }
+  const stock = STOCK_ANSWERS[key];
+  return stock ? { text: stock.text, pasted: false, quality: null, more: stock.more } : null;
+}
+
+/**
+ * The named answerers in the order they are wanted for one question.
+ *
+ * The mix is deliberate (see answer-bank.ts): both generic answers (one of
+ * them pasted in), the one that runs on too long and one funny answer always
+ * come, so that an evaluator sees at once what the labels and tags are for.
+ * The specific and thoughtful answers fill the rest. Ties are broken by a hash
+ * of the question, so a question always draws the same men and different
+ * questions draw different ones.
+ */
+export function rankNamedAnswerers(questionId: string, source: AnswerSource, keys: readonly string[]): string[] {
+  const byHash = [...keys].sort((a, b) => stableHash(`${questionId}:${a}`) - stableHash(`${questionId}:${b}`));
+  if (source.kind === "stock") return byHash;
+  const quality = (key: string) => ANSWER_BANK[source.cardId]?.[key]?.quality;
+  const wanted = [
+    ...byHash.filter((key) => quality(key) === "generic"),
+    ...byHash.filter((key) => quality(key) === "too_long"),
+    ...byHash.filter((key) => quality(key) === "funny").slice(0, 1),
+    ...byHash.filter((key) => quality(key) === "specific" || quality(key) === "thoughtful"),
+  ];
+  return [...wanted, ...byHash.filter((key) => !wanted.includes(key))];
+}
+
+/**
+ * The order in which the chosen men's answers arrive: shuffled by a hash, so
+ * the weak ones do not all come first, followed by the men held in reserve.
+ */
+function arrivalOrder(questionId: string, ranked: readonly string[]): string[] {
+  const chosen = ranked
+    .slice(0, ANSWERS_PER_QUESTION)
+    .sort((a, b) => stableHash(`${questionId}:arrival:${a}`) - stableHash(`${questionId}:arrival:${b}`));
+  return [...chosen, ...ranked.slice(ANSWERS_PER_QUESTION)];
+}
+
+/**
+ * Whether a named asker treats an answer as considered: long enough to say
+ * something, with at least one concrete detail (a number, or a name or a
+ * place written with a capital in mid-sentence), and none of the stock
+ * phrases that would fit anyone. It is a simple check standing in for a
+ * person reading, and the demo pages say so.
+ */
+export function isConsideredAnswer(text: string): boolean {
+  const tidied = tidy(text);
+  if (tidied.length < CONSIDERED_MIN_CHARS) return false;
+  const lower = tidied.toLowerCase();
+  if (CONSIDERED_ANSWER_HINTS.stockPhrases.some((phrase) => lower.includes(phrase))) return false;
+  return hasConcreteDetail(tidied);
+}
+
+function hasConcreteDetail(text: string): boolean {
+  if (/\d/.test(text)) return true;
+  const words = text.split(" ");
+  for (let index = 1; index < words.length; index += 1) {
+    // A capital after a full stop only starts a sentence.
+    if (/[.!?]["')]*$/.test(words[index - 1])) continue;
+    const word = words[index].replace(/^[^A-Za-z]+/, "");
+    if (/^[A-Z][a-z]/.test(word) || /^[A-Z]{2,}/.test(word)) return true;
+  }
+  return false;
+}
+
+// ======================================= named answerers answer real questions
+
+type QuestionRow = typeof questions.$inferSelect;
+
+/** A named answerer with what eligibility looks at. */
+export type NamedAnswerer = { key: string; member: MemberRow; email: string };
+
+async function loadNamedAnswerers(db: Db, cast: Cast): Promise<NamedAnswerer[]> {
+  const ids = [...cast.namedAnswerers.values()];
+  if (ids.length === 0) return [];
+  const rows = await db
+    .select({ member: members, email: users.email })
+    .from(members)
+    .innerJoin(users, eq(users.id, members.userId))
+    .where(inArray(members.userId, ids));
+  return rows.flatMap((row) => {
+    const key = keyOf(cast.namedAnswerers, row.member.userId);
+    return key ? [{ key, member: row.member, email: row.email }] : [];
+  });
+}
+
+/**
+ * The named answerers who may answer this question: active, passing her
+ * filters (with ages as they were when she posted), not blocked either way,
+ * on neither side of an avoid list, and not already in a live introduction
+ * with her. Only the allowance and the fair draw are set aside.
+ */
+export async function namedAnswerersWhoMayAnswer(db: Db, cast: Cast, question: QuestionRow): Promise<NamedAnswerer[]> {
+  const askerRows = await db
+    .select({ member: members, email: users.email })
+    .from(members)
+    .innerJoin(users, eq(users.id, members.userId))
+    .where(eq(members.userId, question.askerId))
+    .limit(1);
+  const asker = askerRows[0];
+  if (!asker || asker.member.status !== "active" || asker.member.hiddenPendingReview) return [];
+
+  const at = question.openedAt;
+  const passing = (await loadNamedAnswerers(db, cast)).filter(
+    ({ member }) =>
+      member.status === "active" &&
+      member.canAnswer &&
+      !member.hiddenPendingReview &&
+      isEligible(factsFromRow(member, at), factsFromRow(asker.member, at), filtersOf(question)),
+  );
+  if (passing.length === 0) return [];
+  const ids = passing.map(({ member }) => member.userId);
+
+  const blocked = await db
+    .select({ blockerId: blocks.blockerId, blockedId: blocks.blockedId })
+    .from(blocks)
+    .where(
+      or(
+        and(eq(blocks.blockerId, question.askerId), inArray(blocks.blockedId, ids)),
+        and(eq(blocks.blockedId, question.askerId), inArray(blocks.blockerId, ids)),
+      ),
+    );
+  const avoided = await excludedByAvoidLists(
+    db,
+    { id: question.askerId, email: asker.email },
+    passing.map(({ member, email }) => ({ id: member.userId, email })),
+  );
+  const live = await db
+    .select({ answererId: introductions.answererId })
+    .from(introductions)
+    .where(
+      and(
+        eq(introductions.askerId, question.askerId),
+        inArray(introductions.answererId, ids),
+        inArray(introductions.status, ["offered", "open"]),
+      ),
+    );
+
+  const excluded = new Set([
+    ...blocked.flatMap((row) => [row.blockerId, row.blockedId]),
+    ...avoided,
+    ...live.map((row) => row.answererId),
+  ]);
+  return passing.filter(({ member }) => !excluded.has(member.userId));
+}
+
+/**
+ * Writes one named answerer's answer, with exactly the columns `submitAnswer`
+ * writes and the same event, so that nothing downstream can tell it apart.
+ */
+export async function writeNamedAnswer(
+  db: Db,
+  entry: { questionId: string; answererId: string; text: string; pasted: boolean; at: Date },
+): Promise<string> {
+  const [row] = await db
+    .insert(answers)
+    .values({
+      questionId: entry.questionId,
+      answererId: entry.answererId,
+      text: entry.text,
+      pasted: entry.pasted,
+      createdAt: entry.at,
+    })
+    .returning({ id: answers.id });
+  await recordEvent(db, {
+    type: "answer_written",
+    userId: entry.answererId,
+    meta: { questionId: entry.questionId, answerId: row.id, pasted: entry.pasted },
+    now: entry.at,
+  });
+  return row.id;
+}
+
+/** The notice `submitAnswer` sends when the last place on a question is taken. */
+async function notifyQuestionFull(db: Db, question: QuestionRow, at: Date): Promise<void> {
+  await notify(db, {
+    toUserId: question.askerId,
+    subject: `Your question has all ${ANSWERS_PER_QUESTION} answers`,
+    body:
+      `Your question now has ${ANSWERS_PER_QUESTION} answers and is closed to new ones. ` +
+      "Read them whenever it suits you. Nothing is held against you if you wait: " +
+      `an answer you have not decided on after ${UNREAD_RETURN_DAYS} days simply goes back to its writer.`,
+    link: `/question/${question.id}`,
+    now: at,
+  });
+}
+
+/**
+ * Adds every named answer to this question that is due by `now`. The n-th
+ * named answer arrives at the n-th offset after posting; real members' answers
+ * take places too, and the question never holds more than its eight. The row
+ * is locked, as `submitAnswer` locks it, so two runs cannot both take a place.
+ * Returns how many answers were added.
+ */
+export async function addNamedAnswers(db: Db, cast: Cast, questionId: string, now: Date): Promise<number> {
+  return db.transaction(async (tx) => {
+    const locked = await tx.select().from(questions).where(eq(questions.id, questionId)).for("update");
+    const question = locked[0];
+    if (!question || question.status !== "open") return 0;
+    if (addDays(question.openedAt, QUESTION_OPEN_DAYS) <= now) return 0;
+
+    const written = await tx
+      .select({ answererId: answers.answererId })
+      .from(answers)
+      .where(eq(answers.questionId, questionId));
+    const answered = new Set(written.flatMap((row) => keyOf(cast.namedAnswerers, row.answererId) ?? []));
+    let total = written.length;
+    let namedSoFar = answered.size;
+    const offsets = DEMO_PACE.answerOffsetsMinutes.slice(0, ANSWERS_PER_QUESTION);
+    // The usual case on a page load: nothing is due yet, so stop before the heavier reads.
+    if (total >= ANSWERS_PER_QUESTION || namedSoFar >= offsets.length) return 0;
+    if (addMinutes(question.openedAt, offsets[namedSoFar]) > now) return 0;
+
+    const allowed = await namedAnswerersWhoMayAnswer(tx, cast, question);
+    const byKey = new Map(allowed.map((person) => [person.key, person]));
+    const source = answerSourceFor(question);
+    // Men who have already answered stay in the plan, so that who comes next does not shift between runs.
+    const planned = [...cast.namedAnswerers.keys()].filter((key) => byKey.has(key) || answered.has(key));
+    const order = arrivalOrder(question.id, rankNamedAnswerers(question.id, source, planned));
+
+    let added = 0;
+    for (const key of order) {
+      if (total >= ANSWERS_PER_QUESTION || namedSoFar >= offsets.length) break;
+      const person = byKey.get(key);
+      if (answered.has(key) || !person) continue;
+      const at = addMinutes(question.openedAt, offsets[namedSoFar]);
+      if (at > now) break;
+      const answer = namedAnswerFor(source, key);
+      if (!answer) continue;
+
+      await writeNamedAnswer(tx, {
+        questionId,
+        answererId: person.member.userId,
+        text: answer.text,
+        pasted: answer.pasted,
+        at,
+      });
+      total += 1;
+      namedSoFar += 1;
+      added += 1;
+      if (total === ANSWERS_PER_QUESTION) await notifyQuestionFull(tx, question, at);
+    }
+    return added;
+  });
+}
+
+async function answerRealQuestions(db: Db, cast: Cast, now: Date): Promise<void> {
+  if (cast.namedAnswerers.size === 0) return;
+  const open = await db
+    .select({ id: questions.id })
+    .from(questions)
+    .innerJoin(users, eq(users.id, questions.askerId))
+    .where(
+      and(
+        eq(questions.status, "open"),
+        gt(questions.openedAt, addDays(now, -QUESTION_OPEN_DAYS)),
+        lte(questions.openedAt, now),
+        isRealMember(users.id, users.isDemo, cast),
+      ),
+    )
+    .orderBy(asc(questions.openedAt));
+  for (const question of open) await addNamedAnswers(db, cast, question.id, now);
+}
+
+// ============================================================ conversations
+
+/**
+ * Sends a persona's next scripted line in a conversation, if one is due: the
+ * first a little after the yes, and after that one each time the other person
+ * has written. A persona never writes twice in a row, and falls quiet when its
+ * lines run out. Lines are written to make sense after anything, because a
+ * persona cannot read what was said to it (see chat-lines.ts).
+ */
+async function sendNextLine(
+  db: Db,
+  introduction: { id: string; respondedAt: Date | null },
+  personaId: string,
+  lines: readonly string[],
+  pace: { firstAfterMinutes: number; replyAfterMinutes: number },
+  now: Date,
+): Promise<void> {
+  const { respondedAt } = introduction;
+  if (respondedAt === null) return;
+  const thread = await db
+    .select({ senderId: messages.senderId, createdAt: messages.createdAt })
+    .from(messages)
+    .where(eq(messages.introductionId, introduction.id))
+    .orderBy(asc(messages.id));
+  // Her opening line came before his yes and is not part of the turn-taking.
+  const afterYes = thread.filter((message) => message.createdAt > respondedAt);
+  const sent = afterYes.filter((message) => message.senderId === personaId).length;
+  if (sent >= lines.length) return;
+
+  const last = afterYes[afterYes.length - 1];
+  let due: Date | null = sent === 0 ? addMinutes(respondedAt, pace.firstAfterMinutes) : null;
+  if (last && last.senderId !== personaId) {
+    const reply = addMinutes(last.createdAt, pace.replyAfterMinutes);
+    if (due === null || reply > due) due = reply;
+  }
+  if (due === null || due > now) return;
+  await sendMessage(db, personaId, introduction.id, { body: lines[sent] }, due);
+}
+
+/** Named answerers say yes to a real asker's introduction, talk, and reply to follow-up questions. */
+async function answerersRespond(db: Db, cast: Cast, now: Date): Promise<void> {
+  const namedIds = [...cast.namedAnswerers.values()];
+  if (namedIds.length === 0) return;
+
+  const waiting = await db
+    .select({ id: introductions.id, answererId: introductions.answererId, createdAt: introductions.createdAt })
+    .from(introductions)
+    .innerJoin(users, eq(users.id, introductions.askerId))
+    .where(
+      and(
+        eq(introductions.status, "offered"),
+        inArray(introductions.answererId, namedIds),
+        isRealMember(users.id, users.isDemo, cast),
+      ),
+    );
+  for (const introduction of waiting) {
+    const at = addMinutes(introduction.createdAt, DEMO_PACE.yesAfterMinutes);
+    if (at > now) continue;
+    // He pays like anyone else once his first introduction has been used: the checkout is pretend.
+    await respondYes(db, introduction.answererId, introduction.id, { useWaiver: false, simulatePayment: "success" }, at);
+  }
+
+  const talking = await db
+    .select({ id: introductions.id, answererId: introductions.answererId, respondedAt: introductions.respondedAt })
+    .from(introductions)
+    .innerJoin(users, eq(users.id, introductions.askerId))
+    .where(
+      and(
+        eq(introductions.status, "open"),
+        inArray(introductions.answererId, namedIds),
+        isRealMember(users.id, users.isDemo, cast),
+      ),
+    );
+  for (const introduction of talking) {
+    const key = keyOf(cast.namedAnswerers, introduction.answererId);
+    const lines = key ? (ANSWERER_CHAT[key] ?? []) : [];
+    await sendNextLine(
+      db,
+      introduction,
+      introduction.answererId,
+      lines,
+      { firstAfterMinutes: DEMO_PACE.answererFirstLineAfterMinutes, replyAfterMinutes: DEMO_PACE.answererReplyAfterMinutes },
+      now,
+    );
+  }
+
+  const asked = await db
+    .select({
+      answerId: answers.id,
+      answererId: answers.answererId,
+      askedAt: answers.followupAskedAt,
+      cardId: questions.cardId,
+      questionText: questions.text,
+    })
+    .from(answers)
+    .innerJoin(questions, eq(questions.id, answers.questionId))
+    .innerJoin(users, eq(users.id, questions.askerId))
+    .where(
+      and(
+        inArray(answers.answererId, namedIds),
+        isNotNull(answers.followupAskedAt),
+        isNull(answers.followupReply),
+        isRealMember(users.id, users.isDemo, cast),
+      ),
+    );
+  for (const followup of asked) {
+    if (followup.askedAt === null) continue;
+    const at = addMinutes(followup.askedAt, DEMO_PACE.followupReplyAfterMinutes);
+    const key = keyOf(cast.namedAnswerers, followup.answererId);
+    if (at > now || !key) continue;
+    const source = answerSourceFor({ cardId: followup.cardId, text: followup.questionText });
+    const more = namedAnswerFor(source, key)?.more ?? STOCK_ANSWERS[key]?.more;
+    if (more) await replyToFollowup(db, followup.answererId, followup.answerId, more, at);
+  }
+}
+
+// ===================================== named askers read real members' answers
+
+function askerPersona(cast: Cast, userId: string): AskerPersona | undefined {
+  const key = keyOf(cast.namedAskers, userId);
+  return NAMED_ASKERS.find((persona) => persona.key === key);
+}
+
+/**
+ * Named askers read what real members wrote to them and follow their script:
+ * a considered answer is kept (with a look at his profile) and, if her script
+ * says so, followed by her introduction; anything else is passed. Then they
+ * talk to whoever said yes, except Tanvi, who goes silent, so that the refund
+ * of his fee can be seen.
+ */
+async function namedAskersAct(db: Db, cast: Cast, now: Date): Promise<void> {
+  const askerIds = [...cast.namedAskers.values()];
+  if (askerIds.length === 0) return;
+  const writer = alias(users, "writer");
+
+  const unread = await db
+    .select({
+      id: answers.id,
+      answererId: answers.answererId,
+      askerId: questions.askerId,
+      text: answers.text,
+      createdAt: answers.createdAt,
+    })
+    .from(answers)
+    .innerJoin(questions, eq(questions.id, answers.questionId))
+    .innerJoin(writer, eq(writer.id, answers.answererId))
+    .where(
+      and(
+        inArray(questions.askerId, askerIds),
+        isNull(answers.decision),
+        isNull(answers.slotReturnedAt),
+        isRealMember(writer.id, writer.isDemo, cast),
+      ),
+    )
+    .orderBy(asc(answers.createdAt));
+  for (const answer of unread) {
+    const at = addHours(answer.createdAt, DEMO_PACE.namedReadAfterHours);
+    if (at > now) continue;
+    const considered = isConsideredAnswer(answer.text);
+    if (considered && askerPersona(cast, answer.askerId)?.script.whenAnswerIsConsidered === "introduce") {
+      await recordProfileView(db, answer.askerId, answer.answererId, at);
+      await decideAnswer(db, answer.askerId, answer.id, { decision: "keep", tags: ["specific"] }, at);
+    } else {
+      await decideAnswer(db, answer.askerId, answer.id, { decision: "pass", tags: [considered ? "specific" : "generic"] }, at);
+    }
+  }
+
+  const kept = await db
+    .select({ id: answers.id, askerId: questions.askerId, decidedAt: answers.decidedAt })
+    .from(answers)
+    .innerJoin(questions, eq(questions.id, answers.questionId))
+    .innerJoin(writer, eq(writer.id, answers.answererId))
+    .leftJoin(introductions, eq(introductions.answerId, answers.id))
+    .where(
+      and(
+        inArray(questions.askerId, askerIds),
+        eq(answers.decision, "keep"),
+        isNull(introductions.id),
+        isRealMember(writer.id, writer.isDemo, cast),
+      ),
+    )
+    .orderBy(asc(answers.decidedAt));
+  for (const answer of kept) {
+    const persona = askerPersona(cast, answer.askerId);
+    if (answer.decidedAt === null || persona?.script.whenAnswerIsConsidered !== "introduce") continue;
+    const at = addMinutes(answer.decidedAt, DEMO_PACE.introduceAfterMinutes);
+    if (at > now) continue;
+    const made = await introduce(db, answer.askerId, answer.id, persona.script.openingLine || DEFAULT_OPENING_LINE, at);
+    // A refusal (he blocked her, or the question has had its two introductions) ends it with a pass.
+    if (!made.ok) await decideAnswer(db, answer.askerId, answer.id, { decision: "pass" }, at);
+  }
+
+  const talking = await db
+    .select({ id: introductions.id, askerId: introductions.askerId, respondedAt: introductions.respondedAt })
+    .from(introductions)
+    .innerJoin(writer, eq(writer.id, introductions.answererId))
+    .where(
+      and(
+        inArray(introductions.askerId, askerIds),
+        eq(introductions.status, "open"),
+        isRealMember(writer.id, writer.isDemo, cast),
+      ),
+    );
+  for (const introduction of talking) {
+    const persona = askerPersona(cast, introduction.askerId);
+    if (!persona || persona.script.goesSilent) continue;
+    await sendNextLine(
+      db,
+      introduction,
+      introduction.askerId,
+      ASKER_CHAT[persona.key] ?? [],
+      { firstAfterMinutes: DEMO_PACE.askerFirstLineAfterMinutes, replyAfterMinutes: DEMO_PACE.askerReplyAfterMinutes },
+      now,
+    );
+  }
+}
+
+/** Background askers read a real member's answer and pass it. Nobody can sign in as one, so nothing more is needed. */
+async function backgroundAskersPass(db: Db, cast: Cast, now: Date): Promise<void> {
+  const askerAccount = alias(users, "asker_account");
+  const writer = alias(users, "writer");
+  const unread = await db
+    .select({ id: answers.id, askerId: questions.askerId, text: answers.text, createdAt: answers.createdAt })
+    .from(answers)
+    .innerJoin(questions, eq(questions.id, answers.questionId))
+    .innerJoin(askerAccount, eq(askerAccount.id, questions.askerId))
+    .innerJoin(writer, eq(writer.id, answers.answererId))
+    .where(
+      and(
+        eq(askerAccount.isDemo, true),
+        notInArray(askerAccount.id, [...cast.handWritten]),
+        isNull(answers.decision),
+        isNull(answers.slotReturnedAt),
+        isRealMember(writer.id, writer.isDemo, cast),
+      ),
+    );
+  for (const answer of unread) {
+    const at = addHours(answer.createdAt, DEMO_PACE.backgroundReadAfterHours);
+    if (at > now) continue;
+    const tag: AnswerTag = isConsideredAnswer(answer.text) ? "specific" : "generic";
+    await decideAnswer(db, answer.askerId, answer.id, { decision: "pass", tags: [tag] }, at);
+  }
+}
+
+// ============================================================ weekly questions
+
+/**
+ * Each named asker asks her card again once a week, so that a real answerer
+ * always finds her question open. A real member's answer is never passed in
+ * bulk: she waits until she has read it herself (above). The background
+ * answers on her old question are passed in one tap, as any asker may.
+ */
+async function namedAskersRepost(db: Db, cast: Cast, now: Date): Promise<void> {
+  const askerIds = [...cast.namedAskers.values()];
+  if (askerIds.length === 0) return;
+  const writer = alias(users, "writer");
+
+  for (let round = 0; round < REPOSTS_PER_RUN; round += 1) {
+    const latest = await db
+      .selectDistinctOn([questions.askerId])
+      .from(questions)
+      .where(inArray(questions.askerId, askerIds))
+      .orderBy(questions.askerId, desc(questions.openedAt));
+    const due = latest.filter((question) => addDays(question.openedAt, WEEK_DAYS) <= now);
+    if (due.length === 0) return;
+
+    let posted = 0;
+    for (const question of due) {
+      const persona = askerPersona(cast, question.askerId);
+      if (!persona) continue;
+      const realWaiting = await db
+        .select({ id: answers.id })
+        .from(answers)
+        .innerJoin(questions, eq(questions.id, answers.questionId))
+        .innerJoin(writer, eq(writer.id, answers.answererId))
+        .where(
+          and(
+            eq(questions.askerId, question.askerId),
+            isNull(answers.decision),
+            isNull(answers.slotReturnedAt),
+            isRealMember(writer.id, writer.isDemo, cast),
+          ),
+        )
+        .limit(1);
+      if (realWaiting.length > 0) continue;
+
+      const [lastDecision] = await db
+        .select({ at: max(answers.decidedAt) })
+        .from(answers)
+        .where(eq(answers.questionId, question.id));
+      const weekUp = addDays(question.openedAt, WEEK_DAYS);
+      const at = lastDecision?.at && lastDecision.at > weekUp ? lastDecision.at : weekUp;
+      if (at > now) continue;
+
+      const undecided = await db
+        .selectDistinct({ questionId: answers.questionId })
+        .from(answers)
+        .innerJoin(questions, eq(questions.id, answers.questionId))
+        .where(and(eq(questions.askerId, question.askerId), isNull(answers.decision), isNull(answers.slotReturnedAt)));
+      for (const row of undecided) await passTheRest(db, question.askerId, row.questionId, at);
+
+      const result = await postQuestion(
+        db,
+        question.askerId,
+        {
+          cardId: persona.question.cardId,
+          minAge: question.minAge,
+          maxAge: question.maxAge,
+          intents: question.intents,
+          requireSharedLanguage: question.requireSharedLanguage,
+          requireSameHomeState: question.requireSameHomeState,
+          showLanguagesInStub: question.showLanguagesInStub,
+        },
+        at,
+      );
+      if (result.ok) posted += 1;
+    }
+    if (posted === 0) return;
+  }
+}
+
+// ===================================================================== run
+
+/**
+ * Does everything the personas and the clock owe by `now`, in the order the
+ * demo was designed in: answers to real members' questions; the named
+ * answerers' yes, messages and follow-up replies; the named askers' reading,
+ * introductions and messages (Tanvi stays silent); background askers' passes;
+ * the weekly questions; the product's own clock jobs; the background city.
+ */
+export async function runEngine(db: Db, now: Date): Promise<void> {
+  const cast = await loadCast(db);
+  if (cast.handWritten.size === 0) return;
+
+  await answerRealQuestions(db, cast, now);
+  await answerersRespond(db, cast, now);
+  await namedAskersAct(db, cast, now);
+  await backgroundAskersPass(db, cast, now);
+  await namedAskersRepost(db, cast, now);
+
+  await settleLapses(db, now);
+  await settleRefunds(db, now);
+  await returnUnreadSlots(db, now);
+  await admitWaiting(db, DEMO_CITY, now);
+  await rebalanceRoles(db, DEMO_CITY, now);
+
+  await rollCity(db, now);
+}
+
+// ============================================================== ensureDemo
+
+const ENGINE_META_KEY = "demo_engine_at";
+const LAST_VISIT_META_KEY = "demo_last_visit_ms";
+
+/** However many pages are opened, the engine runs at most once in this many seconds of app time. */
+const ENGINE_INTERVAL_SECONDS = 60;
+/** While one request runs the engine, others leave it alone for up to this many minutes of app time. */
+const ENGINE_LEASE_MINUTES = 10;
+/** After this many real minutes with nobody using the demo, the next visitor finds the evaluator personas fresh. */
+const IDLE_RESTORE_MINUTES = 45;
+/** The last-visit mark is rewritten at most once in this many real seconds. */
+const VISIT_MARK_SECONDS = 60;
+
+/**
+ * The real time, read here and nowhere else in the demo. Idleness is about
+ * people, so it is measured by the wall clock and not by the app clock, which
+ * "Let an evening pass" moves.
+ */
+function wallClockMs(): number {
+  return Date.now();
+}
+
+async function readMeta(db: Db): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ key: appMeta.key, value: appMeta.value })
+    .from(appMeta)
+    .where(inArray(appMeta.key, [RESTORED_META_KEY, ENGINE_META_KEY, LAST_VISIT_META_KEY]));
+  return new Map(rows.map((row) => [row.key, row.value]));
+}
+
+async function writeMeta(db: Db, key: string, value: string, now: Date): Promise<void> {
+  await db
+    .insert(appMeta)
+    .values({ key, value, updatedAt: now })
+    .onConflictDoUpdate({ target: appMeta.key, set: { value, updatedAt: now } });
+}
+
+/**
+ * Takes the right to run the engine, atomically: the row is changed only if
+ * it still holds what this request read, so of two requests that read the
+ * same value only one can win. The value written is a lease, a time until
+ * which others leave the engine alone.
+ */
+async function claimEngine(db: Db, seen: string | undefined, lease: string, now: Date): Promise<boolean> {
+  if (seen === undefined) {
+    const inserted = await db
+      .insert(appMeta)
+      .values({ key: ENGINE_META_KEY, value: lease, updatedAt: now })
+      .onConflictDoNothing()
+      .returning({ key: appMeta.key });
+    return inserted.length > 0;
+  }
+  const updated = await db
+    .update(appMeta)
+    .set({ value: lease, updatedAt: now })
+    .where(and(eq(appMeta.key, ENGINE_META_KEY), eq(appMeta.value, seen)))
+    .returning({ key: appMeta.key });
+  return updated.length > 0;
+}
+
+/** Gives the lease back, marking the run as done at `now`, unless someone has taken it since. */
+async function releaseEngine(db: Db, lease: string, now: Date): Promise<void> {
+  await db
+    .update(appMeta)
+    .set({ value: now.toISOString(), updatedAt: now })
+    .where(and(eq(appMeta.key, ENGINE_META_KEY), eq(appMeta.value, lease)));
+}
+
+/**
+ * The one entry point for pages and actions in demo mode.
+ *
+ * Seeds the city on first use, restores the evaluator personas if that has
+ * never happened or if nobody has used the demo for a while, and runs the
+ * engine. It is cheap when nothing is due (one read, and at most one small
+ * write a minute), and a claim on an app_meta row keeps two requests from
+ * running the engine at once. It never throws: a page must render even if
+ * the demo could not catch up, and the next request tries again.
+ */
+export async function ensureDemo(db: Db, now: Date): Promise<void> {
+  if (!DEMO_MODE) return;
+  try {
+    const meta = await readMeta(db);
+    const neverRestored = !meta.has(RESTORED_META_KEY);
+    if (neverRestored) {
+      await seedCity(db, now);
+      // Another request is still seeding: leave the rest to whoever comes next.
+      if (!(await isSeeded(db))) return;
+    }
+
+    const wall = wallClockMs();
+    const lastVisit = Number(meta.get(LAST_VISIT_META_KEY));
+    const idle = Number.isFinite(lastVisit) && wall - lastVisit > IDLE_RESTORE_MINUTES * 60_000;
+    const restoreDue = neverRestored || idle;
+    const engineAt = meta.get(ENGINE_META_KEY);
+    const waitMs = restoreDue ? 0 : ENGINE_INTERVAL_SECONDS * 1000;
+    const engineDue = engineAt === undefined || now.getTime() - Date.parse(engineAt) >= waitMs;
+
+    const lease = addMinutes(now, ENGINE_LEASE_MINUTES).toISOString();
+    if (!engineDue || !(await claimEngine(db, engineAt, lease, now))) {
+      if (!Number.isFinite(lastVisit) || wall - lastVisit > VISIT_MARK_SECONDS * 1000) {
+        await writeMeta(db, LAST_VISIT_META_KEY, String(wall), now);
+      }
+      return;
+    }
+
+    try {
+      if (restoreDue) {
+        // Loaded only when needed: a restore is rare, and evaluators.ts itself uses this file.
+        const { restoreEvaluators } = await import("./evaluators");
+        await restoreEvaluators(db, now);
+      }
+      await runEngine(db, now);
+    } finally {
+      await releaseEngine(db, lease, now);
+      await writeMeta(db, LAST_VISIT_META_KEY, String(wall), now);
+    }
+  } catch (error) {
+    console.error("The demo could not catch up with the clock.", error);
+  }
+}

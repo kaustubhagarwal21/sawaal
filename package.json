@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:seed": "tsx --conditions=react-server scripts/seed.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {
