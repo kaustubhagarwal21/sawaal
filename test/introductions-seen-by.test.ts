@@ -84,13 +84,19 @@ describe("a person I introduced myself to", () => {
 
   it("sees a little until they say yes, and the introduction can be withdrawn", () => {
     const line = seenByLine(entry({ ...mine, access: "intro" }));
-    expect(line.who).toBe(`You introduced yourself to Rohit, who answered “${QUESTION}”.`);
+    // The question's own full stop ends the sentence: never a second one after the quote.
+    expect(line.who).toBe(`You introduced yourself to Rohit, who answered “${QUESTION}”`);
     expect(line.sees).toContain("sees a little of your profile until they say yes");
     expect(line.since).toBe("Since Fri 20 Nov.");
     expect(line.actions).toEqual([
       { kind: "withdraw", introductionId: INTRODUCTION_ID },
       { kind: "go", introductionId: INTRODUCTION_ID },
     ]);
+  });
+
+  it("closes the sentence itself when a question written in someone's own words has no full stop", () => {
+    const line = seenByLine(entry({ ...mine, access: "intro", questionText: "Tell me about a place you love" }));
+    expect(line.who).toBe("You introduced yourself to Rohit, who answered “Tell me about a place you love”.");
   });
 
   it("sees everything after a yes, and the conversation can be closed", () => {

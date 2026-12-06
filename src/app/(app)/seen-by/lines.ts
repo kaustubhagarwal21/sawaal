@@ -49,6 +49,15 @@ function quoted(text: string): string {
   return `“${text}”`;
 }
 
+/**
+ * Closes a sentence with a full stop, unless it already ends on a quoted
+ * question that carries its own (a full stop, a question mark or an
+ * exclamation mark inside the closing quote): never “...Sunday.”.
+ */
+function sentence(text: string): string {
+  return /[.?!]”?$/.test(text) ? text : `${text}.`;
+}
+
 export function seenByLine(entry: SeenByInput): SeenByLine {
   const question = quoted(entry.questionText);
   const hasOpened = entry.lastOpenedAt !== null;
@@ -93,7 +102,7 @@ export function seenByLine(entry: SeenByInput): SeenByLine {
   return {
     key: entry.key,
     name,
-    who: `You introduced yourself to ${name}, who answered ${question}.`,
+    who: sentence(`You introduced yourself to ${name}, who answered ${question}`),
     sees:
       entry.access === "intro"
         ? `${name} sees a little of your profile until they say yes: your first name, age, photo, city and your three lines. After a yes, all of it.`
