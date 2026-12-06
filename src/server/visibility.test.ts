@@ -162,11 +162,40 @@ describe("the Seen-by list", () => {
 
     const list = await whoCanSeeMe(db, rohit.id, addDays(NOW, 1));
     expect(list).toHaveLength(1);
-    expect(list[0].lastOpenedAt?.getTime()).toBe(NOW.getTime());
+    expect(list[0].lastOpenedAt).toBeNull();
     const sent = JSON.stringify(list);
     expect(sent).not.toContain(ananya.id);
     expect(sent).not.toContain("Ananya");
     expect(list[0].key).not.toContain(ananya.id);
+  });
+
+  it("gives no opening time on the lines of an unnamed asker, so two of her questions cannot be tied together", async () => {
+    const { db, ananya, rohit } = await askedAndAnswered();
+    const second = await makeQuestion(db, ananya.id, { text: "Walk me through your last Sunday." });
+    await makeAnswer(db, second.id, rohit.id);
+    const meera = await makeAsker(db, { name: "Meera" });
+    await makeAnswer(db, (await makeQuestion(db, meera.id)).id, rohit.id);
+    await recordProfileView(db, ananya.id, rohit.id, addDays(NOW, 1));
+
+    const list = await whoCanSeeMe(db, rohit.id, addDays(NOW, 2));
+    expect(list).toHaveLength(3);
+    expect(list.map((line) => line.lastOpenedAt)).toEqual([null, null, null]);
+  });
+
+  it("counts, on a named line, only the openings since that line began", async () => {
+    const { db, ananya, rohit, answer } = await askedAndAnswered();
+    // He opened her profile during an earlier introduction, long before this one.
+    await recordProfileView(db, rohit.id, ananya.id, addDays(NOW, -30));
+    const introducedAt = addDays(NOW, 1);
+    await makeIntroduction(db, answer, ananya.id, { createdAt: introducedAt });
+
+    const before = await whoCanSeeMe(db, ananya.id, addDays(NOW, 2));
+    expect(before).toHaveLength(1);
+    expect(before[0].lastOpenedAt).toBeNull();
+
+    await recordProfileView(db, rohit.id, ananya.id, introducedAt);
+    const after = await whoCanSeeMe(db, ananya.id, addDays(NOW, 2));
+    expect(after[0].lastOpenedAt?.getTime()).toBe(introducedAt.getTime());
   });
 
   it("lists a passed answer exactly like a kept one, until the same horizon, and drops both after it", async () => {

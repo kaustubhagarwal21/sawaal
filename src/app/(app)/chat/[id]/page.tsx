@@ -145,8 +145,12 @@ function ReasonField({ id }: { id: string }) {
   );
 }
 
-function Menu({ target }: { target: BlockReportTarget | null }) {
-  return target ? <BlockReport target={target} /> : null;
+/**
+ * Block or report the other person. The page is about one introduction, so a
+ * report from here says which, and an upheld one can return a fee paid for it.
+ */
+function Menu({ target, introductionId }: { target: BlockReportTarget | null; introductionId: string }) {
+  return target ? <BlockReport target={target} introductionId={introductionId} /> : null;
 }
 
 type Payment = { paid: boolean; lines: string[] } | null;
@@ -236,6 +240,8 @@ function OfferToMe({
         </h2>
         <Sheet className="px-4 py-4 sm:px-6">
           <ActionForm action={respondYesAction.bind(null, detail.id)} className="space-y-4">
+            {/* The price shown here goes back with the yes, so he is never charged anything but this. */}
+            {detail.fee ? <input type="hidden" name="feeBasis" value={detail.fee.basis} /> : null}
             {offer === null ? null : offer.free ? (
               <p>{offer.sentence}</p>
             ) : (
@@ -284,7 +290,7 @@ function OfferToMe({
       </div>
 
       <div className="mt-6">
-        <Menu target={target} />
+        <Menu target={target} introductionId={detail.id} />
       </div>
     </>
   );
@@ -339,7 +345,7 @@ function OfferFromMe({ detail, target }: { detail: IntroductionDetail; target: B
       </section>
 
       <div className="mt-6">
-        <Menu target={target} />
+        <Menu target={target} introductionId={detail.id} />
       </div>
     </>
   );
@@ -383,7 +389,7 @@ function OpenConversation({
       </Sheet>
 
       <div className="mt-6 space-y-6">
-        <MetSection detail={detail} canSay />
+        <MetSection detail={detail} canSay={detail.mayMarkMet} />
         <PaymentLines payment={payment} />
         {detail.otherId ? (
           <p>
@@ -424,7 +430,7 @@ function OpenConversation({
           ) : null}
         </div>
 
-        <Menu target={target} />
+        <Menu target={target} introductionId={detail.id} />
       </div>
     </>
   );
@@ -466,9 +472,10 @@ function Ended({
       </Sheet>
 
       <div className="mt-6 space-y-6">
-        <MetSection detail={detail} canSay={detail.status === "closed"} />
+        {/* Only after a conversation that took place and was not ended by a block or a suspension: the server's rule. */}
+        <MetSection detail={detail} canSay={detail.status === "closed" && detail.mayMarkMet} />
         <PaymentLines payment={payment} />
-        <Menu target={target} />
+        <Menu target={target} introductionId={detail.id} />
       </div>
     </>
   );

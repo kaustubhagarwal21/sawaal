@@ -6,7 +6,7 @@ import { done, problem, type FormState } from "@/lib/form-state";
 import { memberContext } from "@/server/context";
 import { blockByAnswer, blockMember, reportByAnswer, reportMember } from "@/server/safety";
 
-import { targetFromForm } from "./target";
+import { introductionFromForm, targetFromForm } from "./target";
 
 /**
  * Block and report, from whichever screen the menu sits on.
@@ -43,9 +43,16 @@ export async function reportAction(_previous: FormState, formData: FormData): Pr
 
   const category = String(formData.get("category") ?? "");
   const details = String(formData.get("details") ?? "");
+  // A report from a conversation names its introduction, so that an upheld
+  // report can return a fee. Through an answer, the server finds it itself.
   const result =
     target.kind === "member"
-      ? await reportMember(db, member.userId, { subjectId: target.memberId, category, details }, now)
+      ? await reportMember(
+          db,
+          member.userId,
+          { subjectId: target.memberId, introductionId: introductionFromForm(formData), category, details },
+          now,
+        )
       : await reportByAnswer(db, member.userId, target.answerId, { category, details }, now);
   if (!result.ok) return problem(result.message);
 

@@ -43,6 +43,13 @@ import { isBlockedEitherWay, profileAccess } from "./visibility";
 /** Used when she sends an introduction without writing anything of her own. */
 export const DEFAULT_OPENING_LINE = "I liked your answer.";
 
+/**
+ * The one refusal for every reason two people cannot be in touch: a block in
+ * either direction, an avoid list, or an account paused, suspended or hidden.
+ * One sentence for all of them, so that a refusal never says which it was.
+ */
+export const CANNOT_MEET_MESSAGE = "An introduction to this person is not possible.";
+
 /** The longest note either person may leave when ending an introduction; the value lives in the rules. */
 export { END_REASON_MAX_CHARS };
 
@@ -134,7 +141,7 @@ export async function introduce(
   // One answer for every reason these two cannot meet (a block in either
   // direction, an avoid list, or his account being paused or suspended), so
   // that the refusal cannot be used to find out which of them it was.
-  const cannotMeet = fail("blocked", "An introduction to this person is not possible.");
+  const cannotMeet = fail("blocked", CANNOT_MEET_MESSAGE);
   const answerer = await findMember(db, answer.answererId);
   if (!isActive(answerer) || answerer.hiddenPendingReview) return cannotMeet;
   if (await isBlockedEitherWay(db, askerId, answer.answererId)) return cannotMeet;
@@ -222,17 +229,50 @@ export async function introduce(
 
 // ================================================================ he responds
 
-export type RespondYesError = "not_yours" | "not_waiting" | "too_late" | "payment_failed";
+export type RespondYesError = "not_yours" | "not_waiting" | "too_late" | "price_changed" | "payment_failed";
+
+/** What a yes costs him, given the price as it stands and whether he asked to use his waiver. */
+function basisOfYes(fee: Fee, useWaiver: boolean): FeeBasis {
+  if (fee.basis === "first_free") return "first_free";
+  return useWaiver && fee.waiverAvailable ? "waiver" : "paid";
+}
+
+/**
+ * What he agreed to: the price the page showed him ("first_free" or "paid"),
+ * and, beside a price, whether he ticked his waiver. Null for anything else.
+ */
+function agreedBasisOfYes(shown: string, useWaiver: boolean): FeeBasis | null {
+  if (shown === "first_free") return "first_free";
+  if (shown === "paid") return useWaiver ? "waiver" : "paid";
+  return null;
+}
+
+/** The sentence that tells him the real price when it is not the one he saw. It follows `basisOfYes` case by case. */
+function priceChangedMessage(fee: Fee, useWaiver: boolean): string {
+  let real: string;
+  if (fee.basis === "first_free") real = "Saying yes is now free, because this is your first introduction.";
+  else if (useWaiver && fee.waiverAvailable) real = "Saying yes now uses your free introduction for this year.";
+  else if (useWaiver) {
+    real = `Your free introduction for this year has already been used, so saying yes costs Rs ${fee.amountInr}.`;
+  } else real = `Saying yes now costs Rs ${fee.amountInr}.`;
+  return `The price has changed since this page was shown. ${real} Nothing has been charged: look again, and say yes if you still want to.`;
+}
 
 /**
  * He says yes. This is the one moment in the product at which money can be
  * due, and the conversation opens only if whatever is due has been settled.
+ *
+ * `agreedBasis` is the price the page showed him ("first_free" or "paid").
+ * If the price has changed since (another introduction of his opened, or his
+ * waiver was used, in another tab), nothing happens and he is told the real
+ * price: he is never charged more, or differently, than what he agreed to.
+ * Callers that show no price, such as the demo's personas, leave it out.
  */
 export async function respondYes(
   db: Db,
   answererId: string,
   introductionId: string,
-  options: { useWaiver: boolean; simulatePayment: PaymentSimulation },
+  options: { useWaiver: boolean; simulatePayment: PaymentSimulation; agreedBasis?: string },
   now: Date,
 ): Promise<Result<{ feeBasis: FeeBasis; amountPaidInr: number }, RespondYesError>> {
   const outcome = await db.transaction(async (tx) => {
@@ -256,19 +296,23 @@ export async function respondYes(
       return fail("not_waiting", "This introduction is no longer available.");
     }
 
+    // His own row is held before the price is worked out. Two yeses sent at
+    // once to two different introductions then go one after the other, and
+    // the second sees what the first wrote: they cannot both be his free
+    // first introduction, or both use his one waiver of the year.
+    await tx.select({ userId: members.userId }).from(members).where(eq(members.userId, answererId)).for("update");
     const fee = await feeFor(tx, answererId, now);
-    let feeBasis: FeeBasis;
+    const feeBasis = basisOfYes(fee, options.useWaiver);
+    if (options.agreedBasis !== undefined && agreedBasisOfYes(options.agreedBasis, options.useWaiver) !== feeBasis) {
+      return fail("price_changed", priceChangedMessage(fee, options.useWaiver));
+    }
+
     let amountPaidInr = 0;
-    if (fee.basis === "first_free") {
-      feeBasis = "first_free";
-    } else if (options.useWaiver && fee.waiverAvailable) {
-      feeBasis = "waiver";
-    } else {
+    if (fee.basis === "paid" && feeBasis === "paid") {
       const charge = await chargeIntroductionFee(tx, answererId, introductionId, options.simulatePayment, now);
       // "Already paid" means the fee for this very introduction was taken a
       // moment ago, so there is nothing more to collect.
       if (!charge.ok && charge.error !== "already_paid") return fail("payment_failed", charge.message);
-      feeBasis = "paid";
       amountPaidInr = fee.amountInr;
     }
 
@@ -340,6 +384,23 @@ export async function stepBack(
 
 // ============================================================ ending it later
 
+/**
+ * If he paid and she ended the conversation soon after his yes, he got
+ * nothing for his money, so it goes back. The same whether she withdraws or
+ * closes: the button she chose must not decide whether he is refunded.
+ */
+function refundDueWhenSheEnds(
+  introduction: { status: IntroductionStatus; feeBasis: FeeBasis | null; respondedAt: Date | null },
+  now: Date,
+): boolean {
+  return (
+    introduction.status === "open" &&
+    introduction.feeBasis === "paid" &&
+    introduction.respondedAt !== null &&
+    hoursBetween(introduction.respondedAt, now) <= REFUND_IF_WITHDRAWN_HOURS
+  );
+}
+
 export type WithdrawError = "not_yours" | "already_ended" | "bad_text";
 
 /**
@@ -363,14 +424,9 @@ export async function withdraw(
   const endReason = checkEndReason(reason);
   if (!endReason.ok) return fail("bad_text", END_REASON_TOO_LONG);
 
-  // If he paid and she changed her mind soon afterwards, he got nothing for
-  // his money, so it goes back. The two writes belong together: he must
-  // never be left with a withdrawn introduction and a fee still taken.
-  const refundDue =
-    introduction.status === "open" &&
-    introduction.feeBasis === "paid" &&
-    introduction.respondedAt !== null &&
-    hoursBetween(introduction.respondedAt, now) <= REFUND_IF_WITHDRAWN_HOURS;
+  // The two writes belong together: he must never be left with a withdrawn
+  // introduction and a fee still taken.
+  const refundDue = refundDueWhenSheEnds(introduction, now);
 
   const withdrawn = await db.transaction(async (tx) => {
     const changed = await tx
@@ -422,12 +478,28 @@ export async function closeIntroduction(
   const endReason = checkEndReason(reason);
   if (!endReason.ok) return fail("bad_text", END_REASON_TOO_LONG);
 
-  const changed = await db
-    .update(introductions)
-    .set({ status: "closed", endedAt: now, endedBy: userId, endReason: endReason.text })
-    .where(and(eq(introductions.id, introductionId), eq(introductions.status, "open")))
-    .returning({ id: introductions.id });
-  if (changed.length === 0) return notOpen;
+  // When she closes it, the refund rule of a withdrawal applies. When he
+  // closes it, he chose to end what he paid for, so nothing goes back.
+  const refundDue = introduction.askerId === userId && refundDueWhenSheEnds(introduction, now);
+
+  const closed = await db.transaction(async (tx) => {
+    const changed = await tx
+      .update(introductions)
+      .set({ status: "closed", endedAt: now, endedBy: userId, endReason: endReason.text })
+      .where(and(eq(introductions.id, introductionId), eq(introductions.status, "open")))
+      .returning({ id: introductions.id });
+    if (changed.length === 0) return false;
+    if (refundDue) {
+      await refundIntroductionFee(
+        tx,
+        introductionId,
+        `The conversation was closed within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
+        now,
+      );
+    }
+    return true;
+  });
+  if (!closed) return notOpen;
 
   const other = introduction.askerId === userId ? introduction.answererId : introduction.askerId;
   await notify(db, {
@@ -441,6 +513,31 @@ export async function closeIntroduction(
 }
 
 export type MarkMetError = "not_yours" | "not_open";
+
+/** What `blockMember` in safety.ts writes as the reason when a block ends an introduction. */
+const ENDED_BY_A_BLOCK = "blocked";
+
+/**
+ * Whether "we met" can be said about an introduction: it actually opened (he
+ * said yes), and it is still open or ended as an ordinary goodbye. Not when
+ * it never got past the offer (a block or a suspension can close one that
+ * was only waiting), and not when a block or a suspension ended it: a person
+ * who was blocked or removed must not be able to put "said you met" on the
+ * other's screen, or into the count of first meetings.
+ */
+export function mayMarkMetOn(introduction: {
+  status: IntroductionStatus;
+  respondedAt: Date | null;
+  endedBy: string | null;
+  endReason: string | null;
+}): boolean {
+  if (introduction.respondedAt === null) return false;
+  if (introduction.status === "open") return true;
+  // Only the service ends an introduction without either person's name on it: a suspension.
+  return (
+    introduction.status === "closed" && introduction.endedBy !== null && introduction.endReason !== ENDED_BY_A_BLOCK
+  );
+}
 
 /**
  * Either of them says "we met". First meetings are the number this product
@@ -457,9 +554,10 @@ export async function markMet(
   if (!introduction || (introduction.askerId !== userId && introduction.answererId !== userId)) {
     return fail("not_yours", "That conversation is not yours.");
   }
-  // Two people can only have met if they had first talked.
-  if (introduction.status !== "open" && introduction.status !== "closed") {
-    return fail("not_open", "You can say you met only after a conversation has started.");
+  // Two people can only have met if they had first talked. The refusal does
+  // not say why, so that it cannot tell anyone that a block ended it.
+  if (!mayMarkMetOn(introduction)) {
+    return fail("not_open", "Saying that you met is not possible for this introduction.");
   }
 
   const iAmAsker = introduction.askerId === userId;
@@ -539,6 +637,10 @@ export type IntroductionSummary = {
   status: IntroductionStatus;
   /** For loading the other person's profile and photo. Null once the reader may no longer see them. */
   otherId: string | null;
+  /**
+   * Empty for an answerer once her side is no longer shown, unless he took
+   * part (a yes or a step back); screens then use neutral words instead.
+   */
   otherFirstName: string;
   questionText: string;
   answerText: string;
@@ -552,6 +654,8 @@ export type IntroductionSummary = {
   needsMyResponse: boolean;
   metByMe: boolean;
   metByOther: boolean;
+  /** Whether "We met" may be offered: the rule of `mayMarkMetOn`, which `markMet` applies too. */
+  mayMarkMet: boolean;
 };
 
 export type IntroductionDetail = IntroductionSummary & {
@@ -589,6 +693,8 @@ async function summarise(
       openingLine: introductions.openingLine,
       createdAt: introductions.createdAt,
       respondedAt: introductions.respondedAt,
+      endedBy: introductions.endedBy,
+      endReason: introductions.endReason,
       metAskerAt: introductions.metAskerAt,
       metAnswererAt: introductions.metAnswererAt,
       questionText: questions.text,
@@ -630,12 +736,20 @@ async function summarise(
 
     // She can always read her own history. He is shown her side only while
     // the visibility rule lets him see her, or after a conversation that
-    // really took place was closed. After a withdrawal, a step back or a
-    // lapse he keeps her first name (he already knew it), the question he
-    // answered and his own answer, and nothing else of hers.
+    // really took place (he said yes) was closed. After a withdrawal, a step
+    // back or a lapse he keeps the question he answered and his own answer,
+    // and nothing else of hers.
     let herSideShown = true;
+    let nameShown = true;
     if (myRole === "answerer") {
-      herSideShown = live ? (await profileAccess(db, userId, otherId, now)) !== "none" : row.status === "closed";
+      herSideShown = live
+        ? (await profileAccess(db, userId, otherId, now)) !== "none"
+        : row.status === "closed" && row.respondedAt !== null;
+      // Her first name too, unless he took part: said yes or stepped back.
+      // An introduction she withdrew, or that lapsed, before he did either
+      // stays in neutral words, so his list does not keep a name for the
+      // stub of a question he answered.
+      nameShown = herSideShown || row.respondedAt !== null;
     }
 
     const thread = herSideShown ? sent.filter((message) => message.introductionId === row.id) : [];
@@ -652,7 +766,7 @@ async function summarise(
       myRole,
       status: row.status,
       otherId: herSideShown ? otherId : null,
-      otherFirstName: nameOf.get(otherId) ?? "",
+      otherFirstName: nameShown ? (nameOf.get(otherId) ?? "") : "",
       questionText: row.questionText,
       answerText: row.answerText,
       openingLine: herSideShown ? row.openingLine : null,
@@ -663,6 +777,7 @@ async function summarise(
       needsMyResponse,
       metByMe: iMet !== null,
       metByOther: herSideShown && otherMet !== null,
+      mayMarkMet: mayMarkMetOn(row),
     });
   }
   return summaries;

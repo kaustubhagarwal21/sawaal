@@ -1,10 +1,16 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import { haveIBlocked, myAnswerInIntroduction, myAnswerIntroducedBy } from "@/app/(app)/introductions/lookups";
-import { blocks } from "@/db/schema";
+import * as lookups from "@/app/(app)/introductions/lookups";
+import { getProfileFor } from "@/server/profiles";
+import { blockByAnswer } from "@/server/safety";
 
 import { makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion, NOW } from "./factories";
 import { createTestDb } from "./test-db";
+
+const { myAnswerInIntroduction, myAnswerIntroducedBy } = lookups;
 
 describe("reads the introduction screens make for themselves", () => {
   it("find the answerer's own answer behind an introduction, and nothing for anyone else", async () => {
@@ -29,13 +35,27 @@ describe("reads the introduction screens make for themselves", () => {
     expect(await myAnswerIntroducedBy(db, stranger.id, asker.id)).toBeNull();
   });
 
-  it("look only at the member's own blocks, never at whether someone blocked them", async () => {
-    const db = await createTestDb();
-    const asker = await makeAsker(db);
-    const answerer = await makeAnswerer(db);
-    await db.insert(blocks).values({ blockerId: answerer.id, blockedId: asker.id, at: NOW });
+  it("offer no way to ask whether someone was blocked", () => {
+    expect(Object.keys(lookups).sort()).toEqual(["myAnswerInIntroduction", "myAnswerIntroducedBy"]);
+  });
+});
 
-    expect(await haveIBlocked(db, answerer.id, asker.id)).toBe(true);
-    expect(await haveIBlocked(db, asker.id, answerer.id)).toBe(false);
+describe("a profile the member may not see", () => {
+  it("looks the same to the server whether he blocked her through his answer or never met her", async () => {
+    const db = await createTestDb();
+    const asker = await makeAsker(db, { name: "Ananya" });
+    const stranger = await makeAsker(db, { name: "Meera" });
+    const answerer = await makeAnswerer(db, { name: "Rohit" });
+    const answer = await makeAnswer(db, (await makeQuestion(db, asker.id)).id, answerer.id);
+    await blockByAnswer(db, answerer.id, answer.id, NOW);
+
+    expect(await getProfileFor(db, answerer.id, asker.id, NOW)).toBeNull();
+    expect(await getProfileFor(db, answerer.id, stranger.id, NOW)).toBeNull();
+  });
+
+  it("is not found on the profile page, with no page that speaks of a block", () => {
+    const page = readFileSync(path.join(import.meta.dirname, "../src/app/(app)/person/[id]/page.tsx"), "utf8");
+    expect(page).toContain("if (!view) notFound();");
+    expect(page).not.toMatch(/haveIBlocked|title="Blocked"|You blocked/);
   });
 });

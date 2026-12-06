@@ -15,7 +15,7 @@ import {
   UNREAD_RETURN_DAYS,
 } from "@/config/rules";
 import type { Db } from "@/db";
-import { answers, events, outbox } from "@/db/schema";
+import { answers, blocks, events, members, outbox } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
@@ -24,6 +24,7 @@ import {
   askFollowup,
   cannotAnswerMessage,
   decideAnswer,
+  decisionCanChange,
   myAnswers,
   passTheRest,
   questionFullNotice,
@@ -33,7 +34,10 @@ import {
   tagAnswer,
 } from "./answers";
 import { CANNOT_ANSWER_CODES } from "./eligibility";
+import { CANNOT_MEET_MESSAGE } from "./introductions";
 import { answersUsedThisWeek } from "./places";
+import { getQuestionForAsker } from "./questions";
+import { whoCanSeeMe } from "./visibility";
 
 /** A question old enough that the fair draw is over and anyone eligible may answer. */
 const AFTER_THE_DRAW = { openedAt: addHours(NOW, -(FAIR_DRAW_HOURS + 1)) };
@@ -276,9 +280,46 @@ describe("deciding on an answer", () => {
     const saved = await findAnswer(db, answer.id);
     expect(saved.decision).toBe("pass");
     expect(saved.readAt?.getTime()).toBe(NOW.getTime());
-    expect(saved.decidedAt?.getTime()).toBe(later.getTime());
+    // Only the first decision is dated, so the change moves nothing he can see.
+    expect(saved.decidedAt?.getTime()).toBe(NOW.getTime());
     expect(await noticesTo(db, rohit.id)).toHaveLength(1);
     expect(await eventsOfType(db, "answer_read")).toHaveLength(1);
+  });
+
+  it("leaves the end date on his Seen-by line where it was when a keep becomes a pass", async () => {
+    const { db, ananya, rohit, answer } = await kept();
+    const seenBy = async (at: Date) => (await whoCanSeeMe(db, rohit.id, at)).map((line) => line.until?.getTime());
+    const before = await seenBy(addDays(NOW, 1));
+
+    await decideAnswer(db, ananya.id, answer.id, { decision: "pass" }, addDays(NOW, 3));
+
+    expect(before).toEqual([addDays(NOW, KEEP_DAYS).getTime()]);
+    expect(await seenBy(addDays(NOW, 4))).toEqual(before);
+    // And it ends on the same day it always would have.
+    expect(await whoCanSeeMe(db, rohit.id, addDays(NOW, KEEP_DAYS))).toEqual([]);
+  });
+
+  it("keep_expired: refuses to change a keep once its days have passed, and changes nothing", async () => {
+    const { db, ananya, answer } = await kept();
+
+    const refused = await decideAnswer(db, ananya.id, answer.id, { decision: "pass" }, addDays(NOW, KEEP_DAYS));
+    expect(refused).toMatchObject({ ok: false, error: "keep_expired" });
+    expect(refused.ok ? "" : refused.message).toContain(String(KEEP_DAYS));
+    expect(refused.ok ? "" : refused.message).not.toContain("!");
+    expect(
+      await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["funny"] }, addDays(NOW, KEEP_DAYS + 1)),
+    ).toMatchObject({ ok: false, error: "keep_expired" });
+
+    const saved = await findAnswer(db, answer.id);
+    expect(saved.decision).toBe("keep");
+    expect(saved.decidedAt?.getTime()).toBe(NOW.getTime());
+    expect(saved.tags).toEqual([]);
+  });
+
+  it("says a decision may change before the first one and for the days a keep lasts, and not after", () => {
+    expect(decisionCanChange(null, NOW)).toBe(true);
+    expect(decisionCanChange(NOW, addDays(NOW, KEEP_DAYS - 1))).toBe(true);
+    expect(decisionCanChange(NOW, addDays(NOW, KEEP_DAYS))).toBe(false);
   });
 
   it("does not restart the keeping period when she keeps the same answer again", async () => {
@@ -377,30 +418,49 @@ describe("deciding on an answer", () => {
 });
 
 describe("tagging an answer", () => {
-  it("changes the tags and nothing else", async () => {
+  it("turns the tapped tag on, keeps the tags in the list's order, and changes nothing else", async () => {
     const { db, ananya, rohit, answer } = await askedAndAnswered();
 
-    expect(await tagAnswer(db, ananya.id, answer.id, ["generic", "too_long"], NOW)).toEqual({ ok: true });
+    expect(await tagAnswer(db, ananya.id, answer.id, "too_long", NOW)).toEqual({ ok: true, tags: ["too_long"] });
+    expect(await tagAnswer(db, ananya.id, answer.id, "generic", NOW)).toEqual({ ok: true, tags: ["generic", "too_long"] });
 
     const saved = await findAnswer(db, answer.id);
     expect(saved.tags).toEqual(["generic", "too_long"]);
     expect(saved.decision).toBeNull();
     expect(saved.readAt).toBeNull();
     expect(await noticesTo(db, rohit.id)).toHaveLength(0);
+  });
 
-    await decideAnswer(db, ananya.id, answer.id, { decision: "keep" }, NOW);
-    await tagAnswer(db, ananya.id, answer.id, [], addDays(NOW, 1));
+  it("turns a tag off when it is tapped again, and leaves the others and her decision alone", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["specific", "funny"] }, NOW);
+
+    expect(await tagAnswer(db, ananya.id, answer.id, "specific", addDays(NOW, 1))).toEqual({ ok: true, tags: ["funny"] });
+
     const after = await findAnswer(db, answer.id);
-    expect(after.tags).toEqual([]);
+    expect(after.tags).toEqual(["funny"]);
     expect(after.decision).toBe("keep");
     expect(after.decidedAt?.getTime()).toBe(NOW.getTime());
+  });
+
+  it("keeps both of two taps sent together, each against the tags as stored", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+
+    await Promise.all([
+      tagAnswer(db, ananya.id, answer.id, "funny", NOW),
+      tagAnswer(db, ananya.id, answer.id, "thoughtful", NOW),
+    ]);
+
+    expect((await findAnswer(db, answer.id)).tags).toEqual(["funny", "thoughtful"]);
   });
 
   it("not_yours and bad_tags", async () => {
     const { db, ananya, rohit, answer } = await askedAndAnswered();
 
-    expect(await tagAnswer(db, rohit.id, answer.id, ["funny"], NOW)).toMatchObject({ ok: false, error: "not_yours" });
-    expect(await tagAnswer(db, ananya.id, answer.id, ["rich"], NOW)).toMatchObject({ ok: false, error: "bad_tags" });
+    expect(await tagAnswer(db, rohit.id, answer.id, "funny", NOW)).toMatchObject({ ok: false, error: "not_yours" });
+    for (const tag of ["rich", "", "funny,specific"]) {
+      expect(await tagAnswer(db, ananya.id, answer.id, tag, NOW)).toMatchObject({ ok: false, error: "bad_tags" });
+    }
     expect((await findAnswer(db, answer.id)).tags).toEqual([]);
   });
 });
@@ -506,6 +566,24 @@ describe("the one follow-up question", () => {
     });
   });
 
+  it("blocked: refused with the one vague sentence an introduction gets, after a block either way or once he is away", async () => {
+    const refusals: unknown[] = [];
+    for (const what of ["she blocked him", "he blocked her", "he is suspended"] as const) {
+      const { db, ananya, rohit, answer } = await kept();
+      if (what === "she blocked him") await db.insert(blocks).values({ blockerId: ananya.id, blockedId: rohit.id, at: NOW });
+      if (what === "he blocked her") await db.insert(blocks).values({ blockerId: rohit.id, blockedId: ananya.id, at: NOW });
+      if (what === "he is suspended") await db.update(members).set({ status: "suspended" }).where(eq(members.userId, rohit.id));
+
+      const refused = await askFollowup(db, ananya.id, answer.id, "What happened next?", NOW);
+      expect(refused).toEqual({ ok: false, error: "blocked", message: CANNOT_MEET_MESSAGE });
+      refusals.push(refused);
+      expect((await findAnswer(db, answer.id)).followupText).toBeNull();
+      expect((await noticesTo(db, rohit.id)).map((notice) => notice.subject)).toEqual(["Your answer was read"]);
+    }
+    // The same words whichever it was.
+    expect(new Set(refusals.map((refusal) => JSON.stringify(refusal))).size).toBe(1);
+  });
+
   it("already_asked: one follow-up per answer", async () => {
     const { db, ananya, answer } = await kept();
     await askFollowup(db, ananya.id, answer.id, "What happened next?", NOW);
@@ -598,6 +676,35 @@ describe("replying to a follow-up", () => {
       expect(await replyToFollowup(db, rohit.id, answer.id, text, NOW)).toMatchObject({ ok: false, error: "bad_text" });
     }
     expect((await findAnswer(db, answer.id)).followupReply).toBeNull();
+  });
+
+  it.each(["she blocked him", "he blocked her"] as const)(
+    "is still accepted after %s, but she is not told and is never shown it",
+    async (what) => {
+      const { db, ananya, rohit, question, answer } = await followedUp();
+      const [blockerId, blockedId] = what === "she blocked him" ? [ananya.id, rohit.id] : [rohit.id, ananya.id];
+      await db.insert(blocks).values({ blockerId, blockedId, at: NOW });
+
+      expect(await replyToFollowup(db, rohit.id, answer.id, "I kept the diary.", addHours(NOW, 1))).toEqual({ ok: true });
+      expect((await findAnswer(db, answer.id)).followupReply).toBe("I kept the diary.");
+
+      expect(await noticesTo(db, ananya.id)).toHaveLength(0);
+      const view = await getQuestionForAsker(db, ananya.id, question.id, addHours(NOW, 2));
+      const shown = view!.answers.find((item) => item.answerId === answer.id)!;
+      expect(shown.followup).toMatchObject({ text: "What happened next?", reply: null, repliedAt: null });
+      expect(JSON.stringify(view)).not.toContain("I kept the diary.");
+    },
+  );
+
+  it("is shown to her when nobody has blocked anybody", async () => {
+    const { db, ananya, rohit, question, answer } = await followedUp();
+    await replyToFollowup(db, rohit.id, answer.id, "I kept the diary.", addHours(NOW, 1));
+
+    const view = await getQuestionForAsker(db, ananya.id, question.id, addHours(NOW, 2));
+    expect(view!.answers.find((item) => item.answerId === answer.id)!.followup).toMatchObject({
+      reply: "I kept the diary.",
+      repliedAt: addHours(NOW, 1),
+    });
   });
 
   it("is still accepted after she has passed, so that a refusal cannot tell him he was passed", async () => {

@@ -1,10 +1,24 @@
 import { eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { DEMO_PASSWORD, demoEmail } from "@/config/demo";
 import { sessions, users } from "@/db/schema";
 
 import { createTestDb } from "../../../test/test-db";
 import { checkCredentials, createAccount } from "./accounts";
+
+// Demo mode is read once, when the settings file loads. To test sign-in
+// outside demo mode, this file reads it through a switch it can turn off.
+const demo = vi.hoisted(() => ({ on: true }));
+vi.mock("@/config/demo", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/config/demo")>();
+  return {
+    ...real,
+    get DEMO_MODE() {
+      return demo.on;
+    },
+  };
+});
 import {
   SESSION_DAYS,
   createSession,
@@ -50,6 +64,23 @@ describe("accounts", () => {
 
     expect(await checkCredentials(db, "ananya@example.com", "wrong password")).toBeNull();
     expect(await checkCredentials(db, "nobody@example.com", ananya.password)).toBeNull();
+  });
+
+  it("lets a demo persona in with the public password only while the app is a demonstration", async () => {
+    const db = await createTestDb();
+    const persona = { email: demoEmail("ananya"), password: DEMO_PASSWORD, displayName: "Ananya", isDemo: true };
+    await createAccount(db, persona);
+    await createAccount(db, ananya);
+
+    expect(await checkCredentials(db, persona.email, DEMO_PASSWORD)).toMatchObject({ isDemo: true });
+
+    demo.on = false;
+    onTestFinished(() => {
+      demo.on = true;
+    });
+    // Refused exactly like a wrong password, while real members sign in as before.
+    expect(await checkCredentials(db, persona.email, DEMO_PASSWORD)).toBeNull();
+    expect(await checkCredentials(db, "ananya@example.com", ananya.password)).toMatchObject({ isDemo: false });
   });
 });
 

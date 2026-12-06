@@ -21,6 +21,7 @@ import {
   openQuestionsFor,
   whyCannotAnswer,
 } from "./eligibility";
+import { stubPreview } from "./questions";
 
 /** Filters that let anyone through, so a test can change one thing at a time. */
 const ANYONE: WhoMayAnswer = {
@@ -408,6 +409,21 @@ describe("the questions he may answer", () => {
     ]) {
       expect(everything).not.toContain(secret);
     }
+  });
+
+  it("gives her age band as it was when she posted, so it cannot change while the question is open", async () => {
+    const db = await createTestDb();
+    // Born in 2003: 23 in the year she posts (band 20-23), 24 from New Year's Day (band 24-27).
+    const ananya = await makeAsker(db, { birthYear: 2003 });
+    const rohit = await makeAnswerer(db);
+    const postedAt = new Date("2026-12-31T10:00:00Z");
+    await makeQuestion(db, ananya.id, { openedAt: postedAt });
+    const afterNewYear = new Date("2027-01-02T10:00:00Z");
+
+    const [item] = await openQuestionsFor(db, rohit.id, afterNewYear);
+    expect(item.stub).toBe("A woman, 20-23, in Bengaluru.");
+    // Her own page says the same as his.
+    expect(await stubPreview(db, ananya.id, false, postedAt)).toBe(item.stub);
   });
 
   it("mentions her languages only if she chose to show them, and has no hint for a question in her own words", async () => {

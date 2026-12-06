@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import { looksLikeId } from "@/components/safety/ids";
-import { targetFields, targetFromForm, type BlockReportTarget } from "@/components/safety/target";
+import {
+  introductionFromForm,
+  targetFields,
+  targetFromForm,
+  type BlockReportTarget,
+} from "@/components/safety/target";
 
 const ID = "6f1c2a9e-4b7d-4c1a-9e2f-3d5b8a7c6e10";
 
@@ -47,5 +52,17 @@ describe("the target of a block or a report", () => {
     expect(targetFromForm(form({ targetKind: "question", targetId: ID }))).toBeNull();
     expect(targetFromForm(form({ targetKind: "member", targetId: "someone" }))).toBeNull();
     expect(targetFromForm(form({ targetKind: "member", targetId: new Blob([ID]) }))).toBeNull();
+  });
+});
+
+describe("the introduction a report from a conversation is about", () => {
+  it("travels in its own hidden field and comes back as it went", () => {
+    expect(introductionFromForm(form({ targetKind: "member", targetId: ID, introductionId: ID }))).toBe(ID);
+  });
+
+  it("is absent when the field is missing or has been altered", () => {
+    expect(introductionFromForm(form({ targetKind: "member", targetId: ID }))).toBeNull();
+    expect(introductionFromForm(form({ introductionId: "not-an-id" }))).toBeNull();
+    expect(introductionFromForm(form({ introductionId: new Blob([ID]) }))).toBeNull();
   });
 });

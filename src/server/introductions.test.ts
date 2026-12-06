@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
+import type { PGlite } from "@electric-sql/pglite";
 import { asc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -13,6 +15,7 @@ import {
   RESPONSE_WINDOW_HOURS,
 } from "@/config/rules";
 import type { Db } from "@/db";
+import * as schema from "@/db/schema";
 import { answers, blocks, events, introductions, members, messages, orders, outbox } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
@@ -33,6 +36,7 @@ import {
   stepBack,
   withdraw,
 } from "./introductions";
+import { blockMember } from "./safety";
 
 const FREE_OR_PAID = { useWaiver: false, simulatePayment: "success" } as const;
 
@@ -396,6 +400,86 @@ describe("saying yes", () => {
 
     expect((await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, addHours(NOW, RESPONSE_WINDOW_HOURS))).ok).toBe(true);
   });
+
+  it("holds his own row before working out the price, so two yeses at once are taken one after the other", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    // The same database, with every statement noted in the order it is sent.
+    const sent: string[] = [];
+    const watched = drizzle((db as unknown as { $client: PGlite }).$client, {
+      schema,
+      logger: { logQuery: (query) => sent.push(query) },
+    }) as unknown as Db;
+
+    expect(await respondYes(watched, rohit.id, introductionId, FREE_OR_PAID, NOW)).toMatchObject({ ok: true });
+
+    const holdsHisRow = sent.findIndex((query) => /from "members" where .* for update/i.test(query));
+    const worksOutPrice = sent.findIndex((query) => /"fee_basis" is not null/i.test(query));
+    expect(holdsHisRow).toBeGreaterThanOrEqual(0);
+    expect(worksOutPrice).toBeGreaterThan(holdsHisRow);
+  });
+
+  it("gives only one of two yeses sent at once his free first introduction", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+
+    const both = await Promise.all([
+      respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW),
+      respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW),
+    ]);
+
+    expect(both.map((result) => (result.ok ? result.feeBasis : result.error)).sort()).toEqual(["first_free", "paid"]);
+    expect(await db.select().from(orders)).toHaveLength(1);
+  });
+
+  it("price_changed: refuses a yes that would now cost what the page did not show, and charges nothing", async () => {
+    // The page showed his first introduction as free...
+    const { db, rohit, introductionId } = await introduced();
+    // ...but another introduction of his opened in the meantime.
+    const other = await anotherIntroductionTo(db, rohit.id, NOW);
+    await respondYes(db, rohit.id, other.id, FREE_OR_PAID, NOW);
+    const before = await introductionRow(db, introductionId);
+
+    const refused = await respondYes(db, rohit.id, introductionId, { ...FREE_OR_PAID, agreedBasis: "first_free" }, NOW);
+    expect(refused).toMatchObject({ ok: false, error: "price_changed" });
+    const message = refused.ok ? "" : refused.message;
+    expect(message).toContain(`Rs ${INTRODUCTION_FEE_INR}`);
+    expect(message).not.toMatch(/[!—]/);
+    expect(await introductionRow(db, introductionId)).toEqual(before);
+    expect(await db.select().from(orders)).toEqual([]);
+
+    // Seen at the real price, the yes goes through.
+    expect(
+      await respondYes(db, rohit.id, introductionId, { ...FREE_OR_PAID, agreedBasis: "paid" }, NOW),
+    ).toMatchObject({ ok: true, feeBasis: "paid", amountPaidInr: INTRODUCTION_FEE_INR });
+  });
+
+  it("price_changed: never charges him when the waiver he ticked has gone in the meantime", async () => {
+    const { db, rohit, introductionId } = await introduced();
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    const third = await anotherIntroductionTo(db, rohit.id, NOW);
+    // Both pages offered the waiver beside the price; the first yes used it.
+    const withWaiver = { useWaiver: true, simulatePayment: "success", agreedBasis: "paid" } as const;
+    expect(await respondYes(db, rohit.id, second.id, withWaiver, NOW)).toMatchObject({ ok: true, feeBasis: "waiver" });
+
+    const refused = await respondYes(db, rohit.id, third.id, withWaiver, NOW);
+    expect(refused).toMatchObject({ ok: false, error: "price_changed" });
+    expect(refused.ok ? "" : refused.message).toContain("already been used");
+    expect(await db.select().from(orders)).toEqual([]);
+    expect((await introductionRow(db, third.id)).status).toBe("offered");
+  });
+
+  it("price_changed: says so when a yes he expected to pay for is now free, or the price sent is not one he was shown", async () => {
+    const { db, rohit, introductionId } = await introduced();
+
+    const refused = await respondYes(db, rohit.id, introductionId, { ...FREE_OR_PAID, agreedBasis: "paid" }, NOW);
+    expect(refused).toMatchObject({ ok: false, error: "price_changed" });
+    expect(refused.ok ? "" : refused.message).toContain("now free");
+    expect(
+      await respondYes(db, rohit.id, introductionId, { ...FREE_OR_PAID, agreedBasis: "" }, NOW),
+    ).toMatchObject({ ok: false, error: "price_changed" });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
+  });
 });
 
 describe("stepping back", () => {
@@ -524,6 +608,36 @@ describe("closing a conversation", () => {
     expect(await noticesTo(db, other.id)).toHaveLength(noticesBefore + 1);
   });
 
+  it(`returns his fee when she closes within ${REFUND_IF_WITHDRAWN_HOURS} hours of his yes, as a withdrawal would`, async () => {
+    const { db, rohit } = await talking();
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+    const at = addHours(NOW, REFUND_IF_WITHDRAWN_HOURS);
+
+    expect(await closeIntroduction(db, second.askerId, second.id, "", at)).toEqual({ ok: true });
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ introductionId: second.id, status: "refunded" });
+    expect(order.refundedAt?.getTime()).toBe(at.getTime());
+    expect(order.refundReason).toContain(`${REFUND_IF_WITHDRAWN_HOURS} hours`);
+  });
+
+  it("keeps his fee when she closes later than that, or when he closes it himself", async () => {
+    const late = await talking();
+    const second = await anotherIntroductionTo(late.db, late.rohit.id, NOW);
+    await respondYes(late.db, late.rohit.id, second.id, FREE_OR_PAID, NOW);
+    expect((await closeIntroduction(late.db, second.askerId, second.id, "", addHours(NOW, REFUND_IF_WITHDRAWN_HOURS + 1))).ok).toBe(
+      true,
+    );
+    expect((await late.db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+
+    const his = await talking();
+    const third = await anotherIntroductionTo(his.db, his.rohit.id, NOW);
+    await respondYes(his.db, his.rohit.id, third.id, FREE_OR_PAID, NOW);
+    expect((await closeIntroduction(his.db, his.rohit.id, third.id, "", addHours(NOW, 1))).ok).toBe(true);
+    expect((await his.db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
   it("is refused to outsiders, before the conversation is open, and with a long reason", async () => {
     const { db, ananya, rohit, introductionId } = await introduced();
     const imran = await makeAnswerer(db);
@@ -583,6 +697,52 @@ describe("saying that you met", () => {
     await stepBack(db, rohit.id, introductionId, NOW);
     expect(await markMet(db, ananya.id, introductionId, NOW)).toMatchObject({ error: "not_open" });
     expect((await db.select().from(events)).filter((event) => event.type === "met")).toEqual([]);
+  });
+
+  it("cannot be said about an offer that a block closed before he ever answered", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    await blockMember(db, ananya.id, rohit.id, NOW);
+    expect((await introductionRow(db, introductionId)).status).toBe("closed");
+
+    for (const who of [ananya, rohit]) {
+      expect(await markMet(db, who.id, introductionId, NOW)).toMatchObject({ ok: false, error: "not_open" });
+    }
+    expect((await myIntroductions(db, ananya.id, NOW))[0].mayMarkMet).toBe(false);
+  });
+
+  it.each(["a block", "a suspension"] as const)(
+    "cannot be said, by either of them, about a conversation that %s ended",
+    async (ending) => {
+      const { db, ananya, rohit, introductionId } = await talking();
+      if (ending === "a block") await blockMember(db, rohit.id, ananya.id, addDays(NOW, 1));
+      if (ending === "a suspension") {
+        // As the founder's decision on a report does it.
+        await db.update(members).set({ status: "suspended" }).where(eq(members.userId, ananya.id));
+        await db
+          .update(introductions)
+          .set({ status: "closed", endedAt: addDays(NOW, 1), endedBy: null, endReason: "member_suspended" })
+          .where(eq(introductions.id, introductionId));
+      }
+
+      for (const who of [ananya, rohit]) {
+        expect(await markMet(db, who.id, introductionId, addDays(NOW, 2))).toMatchObject({ ok: false, error: "not_open" });
+      }
+      const row = await introductionRow(db, introductionId);
+      expect({ asker: row.metAskerAt, answerer: row.metAnswererAt }).toEqual({ asker: null, answerer: null });
+      expect((await myIntroductions(db, rohit.id, addDays(NOW, 2)))[0].mayMarkMet).toBe(false);
+    },
+  );
+
+  it("is offered while they talk and after an ordinary goodbye, and never before a yes", async () => {
+    const { db, ananya, rohit, introductionId } = await introduced();
+    const offeredNow = async () => (await myIntroductions(db, ananya.id, NOW))[0].mayMarkMet;
+
+    expect(await offeredNow()).toBe(false);
+    await respondYes(db, rohit.id, introductionId, FREE_OR_PAID, NOW);
+    expect(await offeredNow()).toBe(true);
+    await closeIntroduction(db, ananya.id, introductionId, "Not for me.", NOW);
+    expect(await offeredNow()).toBe(true);
+    expect((await myIntroductions(db, rohit.id, NOW))[0].mayMarkMet).toBe(true);
   });
 });
 
@@ -647,6 +807,7 @@ describe("a member's list of introductions", () => {
       needsMyResponse: true,
       metByMe: false,
       metByOther: false,
+      mayMarkMet: false,
     });
 
     const [hers] = await myIntroductions(db, ananya.id, NOW);
@@ -702,9 +863,14 @@ describe("a member's list of introductions", () => {
     expect((await myIntroductions(db, ananya.id, NOW))[0]).toMatchObject({ metByMe: false, metByOther: true });
   });
 
-  it.each(["withdrawn", "declined", "lapsed"] as const)(
-    "leaves him only her first name once the introduction is %s",
-    async (ending) => {
+  it.each([
+    ["withdrawn", ""],
+    ["lapsed", ""],
+    // He stepped back himself, so he took part and keeps the name he answered to.
+    ["declined", "Ananya"],
+  ] as const)(
+    "leaves him nothing of hers but what he took part in once the introduction is %s",
+    async (ending, firstName) => {
       const { db, ananya, rohit, question, answer, introductionId } = await introduced("Your steel box made me laugh.");
       let at = NOW;
       if (ending === "withdrawn") await withdraw(db, ananya.id, introductionId, "", at);
@@ -720,7 +886,7 @@ describe("a member's list of introductions", () => {
         myRole: "answerer",
         status: ending,
         otherId: null,
-        otherFirstName: "Ananya",
+        otherFirstName: firstName,
         // The question he answered and his own answer were never hers to take back.
         questionText: question.text,
         answerText: answer.text,
@@ -732,6 +898,7 @@ describe("a member's list of introductions", () => {
         needsMyResponse: false,
         metByMe: false,
         metByOther: false,
+        mayMarkMet: false,
       });
 
       // She keeps her own history.
@@ -739,6 +906,30 @@ describe("a member's list of introductions", () => {
       expect(hers).toMatchObject({ status: ending, otherId: rohit.id, openingLine: "Your steel box made me laugh.", messageCount: 1 });
     },
   );
+
+  it("keeps her name for him after a yes, however it ended, and drops it after an offer closed by a block", async () => {
+    const withdrawnAfterYes = await talking();
+    await withdraw(withdrawnAfterYes.db, withdrawnAfterYes.ananya.id, withdrawnAfterYes.introductionId, "", NOW);
+    expect((await myIntroductions(withdrawnAfterYes.db, withdrawnAfterYes.rohit.id, NOW))[0]).toMatchObject({
+      status: "withdrawn",
+      otherId: null,
+      otherFirstName: "Ananya",
+    });
+
+    // Closed by a block before he ever answered: no conversation took place.
+    const { db, ananya, rohit, introductionId } = await introduced();
+    await db.insert(blocks).values({ blockerId: ananya.id, blockedId: rohit.id, at: NOW });
+    await db
+      .update(introductions)
+      .set({ status: "closed", endedAt: NOW, endedBy: ananya.id, endReason: "blocked" })
+      .where(eq(introductions.id, introductionId));
+    expect((await myIntroductions(db, rohit.id, NOW))[0]).toMatchObject({
+      status: "closed",
+      otherId: null,
+      otherFirstName: "",
+      openingLine: null,
+    });
+  });
 
   it("still shows him the conversation's outline after it was closed", async () => {
     const { db, ananya, rohit, introductionId } = await talking();

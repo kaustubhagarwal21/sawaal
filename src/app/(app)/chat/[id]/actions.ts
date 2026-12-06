@@ -25,14 +25,28 @@ const NOT_YOURS = "That introduction is not yours.";
 /**
  * He says yes. The payment is a test: no provider is connected, so the
  * server records a test order and the page says plainly that no money moved.
+ *
+ * The form carries the price the page showed him. If the server's price is
+ * different by now, nothing happens: the page is drawn again with the real
+ * price, under the server's sentence saying so.
  */
 export async function respondYesAction(introductionId: string, _previous: FormState, formData: FormData): Promise<FormState> {
   const { db, member, now } = await memberContext();
   if (!looksLikeId(introductionId)) return problem(NOT_YOURS);
 
   const useWaiver = formData.get("useWaiver") === "yes";
-  const result = await respondYes(db, member.userId, introductionId, { useWaiver, simulatePayment: "success" }, now);
-  if (!result.ok) return problem(result.message);
+  const agreedBasis = String(formData.get("feeBasis") ?? "");
+  const result = await respondYes(
+    db,
+    member.userId,
+    introductionId,
+    { useWaiver, simulatePayment: "success", agreedBasis },
+    now,
+  );
+  if (!result.ok) {
+    if (result.error === "price_changed") refresh();
+    return problem(result.message);
+  }
 
   refresh();
   return done("You said yes. The conversation is open.");

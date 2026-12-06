@@ -11,7 +11,7 @@ import { isId } from "@/server/eligibility";
 import { introduce } from "@/server/introductions";
 import { closeQuestion } from "@/server/questions";
 
-import { followupTextFrom, toggledTags } from "../question-view";
+import { followupTextFrom } from "../question-view";
 
 /**
  * What she does on the screen where she reads the answers to her question.
@@ -39,12 +39,14 @@ export async function decideAction(_previous: FormState, formData: FormData): Pr
   return null;
 }
 
-/** One tap on a tag turns it on or off; the other tags stay as they were. */
+/**
+ * One tap on a tag turns it on or off; the other tags stay as they were.
+ * Only the tapped tag is sent: the server turns it on or off against the tags
+ * it holds, so a page drawn before another tap cannot undo that tap.
+ */
 export async function tagAction(_previous: FormState, formData: FormData): Promise<FormState> {
   const { db, member, now } = await memberContext();
-  const current = formData.getAll("current").filter((value): value is string => typeof value === "string");
-  const tags = toggledTags(current, textOf(formData, "tag"));
-  const tagged = await tagAnswer(db, member.userId, textOf(formData, "answerId"), tags, now);
+  const tagged = await tagAnswer(db, member.userId, textOf(formData, "answerId"), textOf(formData, "tag"), now);
   if (!tagged.ok) return problem(tagged.message);
   refresh();
   return null;

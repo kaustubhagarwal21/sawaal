@@ -20,8 +20,10 @@ import { checkAnswerText, findContactDetails, tidy } from "@/lib/text-checks";
 import { addDays, addHours } from "@/lib/time";
 
 import { findQuestion, isId, whyCannotAnswer, type CannotAnswer } from "./eligibility";
+import { CANNOT_MEET_MESSAGE } from "./introductions";
 import { notify, recordEvent } from "./notices";
 import { fail, type Result } from "./result";
+import { isBlockedEitherWay, profileAccess } from "./visibility";
 
 /**
  * Answers: writing one, and what the asker then does with it.
@@ -169,6 +171,17 @@ function knownTags(tags: readonly string[]): AnswerTag[] | null {
 }
 
 /**
+ * Whether her decision on an answer may still change: always before her
+ * first decision, and for `KEEP_DAYS` after it. That is exactly as long as
+ * the answer lets her see its writer, and as long as his Seen-by list shows
+ * her. After it the decision is settled, so nothing she does later can touch
+ * anything he sees.
+ */
+export function decisionCanChange(decidedAt: Date | null, now: Date): boolean {
+  return decidedAt === null || addDays(decidedAt, KEEP_DAYS) > now;
+}
+
+/**
  * Writes a keep or a pass, and tells the writer his answer was read if this
  * is the first decision on it.
  *
@@ -190,9 +203,12 @@ async function settle(
     .set({
       readAt: answer.readAt ?? now,
       decision: change.decision,
-      // Keeping an answer a second time must not restart the days it may be
-      // kept for, or "keep" would be a way to hold on to someone's profile for ever.
-      decidedAt: answer.decision === change.decision ? answer.decidedAt : now,
+      // Only her first decision is dated. His Seen-by list shows her view
+      // ending `KEEP_DAYS` after this date, keep or pass alike: if a later
+      // change moved the date, the line would move with it and tell him she
+      // had changed her mind. It also stops "keep" from holding on to
+      // someone's profile for ever by keeping it again.
+      decidedAt: answer.decidedAt ?? now,
       ...(change.tags ? { tags: change.tags } : {}),
     })
     .where(eq(answers.id, answer.id));
@@ -219,7 +235,8 @@ async function settle(
 /**
  * The asker keeps or passes an answer. (Introducing herself is a separate
  * act with its own checks and is not done here.) A keep may later become a
- * pass; a pass is final, and so is an introduction.
+ * pass, within `KEEP_DAYS` of keeping it; a pass is final, and so is an
+ * introduction.
  *
  * Leave `tags` out to keep whatever tags the answer already has.
  */
@@ -229,7 +246,9 @@ export async function decideAnswer(
   answerId: string,
   input: { decision: "keep" | "pass"; tags?: readonly string[] },
   now: Date,
-): Promise<Result<object, "not_yours" | "bad_decision" | "bad_tags" | "already_decided" | "timed_out">> {
+): Promise<
+  Result<object, "not_yours" | "bad_decision" | "bad_tags" | "already_decided" | "timed_out" | "keep_expired">
+> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
@@ -252,6 +271,12 @@ export async function decideAnswer(
         `This answer waited more than ${UNREAD_RETURN_DAYS} days and has gone back to its writer.`,
       );
     }
+    if (!decisionCanChange(held.answer.decidedAt, now)) {
+      return fail(
+        "keep_expired",
+        `You kept this answer more than ${KEEP_DAYS} days ago, so your decision on it can no longer change.`,
+      );
+    }
 
     await settle(tx, held, { decision, tags }, now);
     return { ok: true };
@@ -259,25 +284,37 @@ export async function decideAnswer(
 }
 
 /**
- * Changes the one-tap tags on an answer and nothing else. Tags reach the
- * writer only in his Readout, added up across several readers.
+ * One tap on a tag: turns it on if it was off, off if it was on, and changes
+ * nothing else. Tags reach the writer only in his Readout, added up across
+ * several readers.
+ *
+ * Only the tapped tag comes from the screen. It is turned on or off against
+ * the tags as stored, with the answer's row held, so two taps in quick
+ * succession (or in two tabs) each change their own tag and never undo the
+ * other's, as they could if the screen sent the whole list it last saw.
  */
 export async function tagAnswer(
   db: Db,
   askerId: string,
   answerId: string,
-  tags: readonly string[],
+  tag: string,
   now: Date,
-): Promise<Result<object, "not_yours" | "bad_tags">> {
+): Promise<Result<{ tags: AnswerTag[] }, "not_yours" | "bad_tags">> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
-    const known = knownTags(tags);
-    if (known === null) return fail("bad_tags", "One of those tags is not one we know.");
+    const known = knownTags([tag]);
+    if (known === null || known.length !== 1) return fail("bad_tags", "That tag is not one we know.");
+    const [tapped] = known;
 
-    await tx.update(answers).set({ tags: known }).where(eq(answers.id, answerId));
-    await recordEvent(tx, { type: "answer_tagged", userId: askerId, meta: { answerId, tags: known }, now });
-    return { ok: true };
+    const stored = held.answer.tags;
+    const toggled = stored.includes(tapped) ? stored.filter((each) => each !== tapped) : [...stored, tapped];
+    // In the fixed order of the list, whatever order they were tapped in.
+    const tags = ANSWER_TAGS.filter((each) => toggled.includes(each));
+
+    await tx.update(answers).set({ tags }).where(eq(answers.id, answerId));
+    await recordEvent(tx, { type: "answer_tagged", userId: askerId, meta: { answerId, tags }, now });
+    return { ok: true, tags };
   });
 }
 
@@ -333,7 +370,7 @@ export async function askFollowup(
   answerId: string,
   text: string,
   now: Date,
-): Promise<Result<object, "not_yours" | "not_kept" | "already_asked" | "bad_text">> {
+): Promise<Result<object, "not_yours" | "not_kept" | "already_asked" | "blocked" | "bad_text">> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
@@ -346,6 +383,13 @@ export async function askFollowup(
     }
     if (answer.followupText !== null) {
       return fail("already_asked", "You have already asked your one follow-up on this answer.");
+    }
+    // A follow-up reaches him, so it needs what an introduction needs: that
+    // she may still see him. A block either way, or his account being paused
+    // or taken down, gets the one vague refusal `introduce` gives, so that it
+    // cannot tell her that he blocked her.
+    if ((await profileAccess(tx, askerId, answer.answererId, now)) === "none") {
+      return fail("blocked", CANNOT_MEET_MESSAGE);
     }
     const checked = checkShortText(text, FOLLOWUP_MIN_CHARS, FOLLOWUP_MAX_CHARS, "A follow-up");
     if (!checked.ok) return checked;
@@ -392,10 +436,11 @@ export async function replyToFollowup(
     if (!checked.ok) return checked;
 
     await tx.update(answers).set({ followupReply: checked.text, followupRepliedAt: now }).where(eq(answers.id, answerId));
-    // His reply is accepted whatever she has decided since, because refusing
-    // it would tell him he had been passed. She is told only if she is still
-    // keeping the answer.
-    if (answer.decision === "keep") {
+    // His reply is accepted whatever has happened since, because refusing it
+    // would tell him he had been passed, or blocked. She is told only if she
+    // is still keeping the answer and neither has blocked the other; after a
+    // block she is never shown the reply at all.
+    if (answer.decision === "keep" && !(await isBlockedEitherWay(tx, held.askerId, answererId))) {
       await notify(tx, {
         toUserId: held.askerId,
         subject: "A reply to your follow-up",

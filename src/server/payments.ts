@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, count, desc, eq, gt, isNotNull, lte } from "drizzle-orm";
+import { and, count, desc, eq, gt, isNotNull, lte, or } from "drizzle-orm";
 
 import {
   FIRST_INTRODUCTION_FREE,
@@ -130,6 +130,10 @@ export async function chargeIntroductionFee(
  * money goes back without his having to ask. Her opening line was written
  * before his yes and therefore does not count as a reply.
  *
+ * That holds while the conversation is open, and equally once she has closed
+ * it herself without writing: closing is not a reply. If he closed it, he
+ * chose to stop, and nothing goes back.
+ *
  * Returns how many introductions were refunded. The demo clock calls this.
  */
 export async function settleRefunds(db: Db, now: Date): Promise<number> {
@@ -142,7 +146,15 @@ export async function settleRefunds(db: Db, now: Date): Promise<number> {
     })
     .from(introductions)
     .innerJoin(orders, and(eq(orders.introductionId, introductions.id), eq(orders.status, "paid")))
-    .where(and(eq(introductions.status, "open"), lte(introductions.respondedAt, cutoff)));
+    .where(
+      and(
+        lte(introductions.respondedAt, cutoff),
+        or(
+          eq(introductions.status, "open"),
+          and(eq(introductions.status, "closed"), eq(introductions.endedBy, introductions.askerId)),
+        ),
+      ),
+    );
 
   let refunded = 0;
   for (const introduction of waiting) {

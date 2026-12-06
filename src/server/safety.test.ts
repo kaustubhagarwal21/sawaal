@@ -360,8 +360,8 @@ describe("blocking and reporting through an answer", () => {
     expect(result).toEqual({ ok: true, reportId: stored.id, hiddenNow: false });
   });
 
-  it("hides her at once for a serious category, and still checks what was typed", async () => {
-    const { db, ananya, rohit, answer } = await answered();
+  it("checks what was typed", async () => {
+    const { db, rohit, answer } = await answered();
 
     expect(await reportByAnswer(db, rohit.id, answer.id, { category: "boring", details: "" }, NOW)).toMatchObject({
       ok: false,
@@ -370,6 +370,52 @@ describe("blocking and reporting through an answer", () => {
     const tooLong = { category: "other", details: "x".repeat(REPORT_DETAILS_MAX_CHARS + 1) };
     expect(await reportByAnswer(db, rohit.id, answer.id, tooLong, NOW)).toMatchObject({ ok: false, error: "details_too_long" });
     expect(await db.select().from(reports)).toHaveLength(0);
+  });
+
+  it.each(AUTO_HIDE_CATEGORIES)(
+    "never hides someone who has not introduced herself, even for %s: the report waits for a person",
+    async (category) => {
+      const { db, ananya, rohit, answer } = await answered();
+
+      const filed = await reportByAnswer(db, rohit.id, answer.id, { category, details: "" }, NOW);
+
+      expect(filed).toMatchObject({ ok: true, hiddenNow: false });
+      const [stored] = await db.select().from(reports);
+      expect(stored).toMatchObject({ subjectId: ananya.id, category, status: "open" });
+      expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+      // Nothing changed that he could watch for: she is still seen by those who may see her.
+      expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("full");
+    },
+  );
+
+  it("carries the introduction made through that answer, so that an upheld report returns his fee", async () => {
+    const { db, rohit, answer, introduction } = await introduced("open");
+    await paidBy(db, rohit.id, introduction.id);
+    const founder = await makeFounder(db);
+
+    expect(await reportByAnswer(db, rohit.id, answer.id, rude, NOW)).toMatchObject({ ok: true });
+    const [stored] = await db.select().from(reports);
+    expect(stored.introductionId).toBe(introduction.id);
+
+    expect(await resolveReport(db, founder.id, stored.id, "suspended", addHours(NOW, 1))).toMatchObject({
+      ok: true,
+      refundedInr: INTRODUCTION_FEE_INR,
+    });
+    expect((await db.select().from(orders))[0].status).toBe("refunded");
+  });
+
+  it("takes the introduction only from his own answer, never from what the form says", async () => {
+    const { db, ananya, rohit, answer } = await answered();
+    // Whatever id a doctored form might carry is not even read.
+    const doctored = { ...rude, introductionId: randomUUID() } as unknown as typeof rude;
+
+    expect(await reportByAnswer(db, rohit.id, answer.id, doctored, NOW)).toMatchObject({ ok: true });
+    const [stored] = await db.select().from(reports);
+    expect(stored).toMatchObject({ subjectId: ananya.id, introductionId: null });
+  });
+
+  it("hides her at once for a serious category once she has introduced herself to him", async () => {
+    const { db, ananya, rohit, answer } = await introduced("open");
 
     const serious = await reportByAnswer(db, rohit.id, answer.id, { category: "intimate_image", details: "" }, NOW);
     expect(serious).toMatchObject({ ok: true, hiddenNow: true });

@@ -26,7 +26,7 @@ import { fairDraw, readingOrder } from "@/lib/fair-draw";
 import { checkQuestionText } from "@/lib/text-checks";
 import { addDays } from "@/lib/time";
 
-import { eligibleAnswerers, filtersOf, findQuestion, isAcceptingAnswers, stubFor } from "./eligibility";
+import { blockedWith, eligibleAnswerers, filtersOf, findQuestion, isAcceptingAnswers, stubFor } from "./eligibility";
 import { findMember, isActive, type MemberRow } from "./facts";
 import { recordEvent } from "./notices";
 import { admitWaiting } from "./places";
@@ -328,6 +328,8 @@ export type AnswerForAsker = {
   pasted: boolean;
   readAt: Date | null;
   decision: Decision | null;
+  /** When she first decided on it. A keep can still become a pass for `KEEP_DAYS` after this, and not later. */
+  decidedAt: Date | null;
   /** True when she did not decide in time and the slot went back to its writer. Nothing more can be decided on it. */
   timedOut: boolean;
   tags: AnswerTag[];
@@ -377,6 +379,7 @@ export async function getQuestionForAsker(
       pasted: answers.pasted,
       readAt: answers.readAt,
       decision: answers.decision,
+      decidedAt: answers.decidedAt,
       slotReturnedAt: answers.slotReturnedAt,
       tags: answers.tags,
       followupText: answers.followupText,
@@ -392,10 +395,16 @@ export async function getQuestionForAsker(
     .leftJoin(introductions, eq(introductions.answerId, answers.id))
     .where(eq(answers.questionId, questionId));
 
+  // A writer may reply to her follow-up after either of them has blocked the
+  // other: his reply is accepted so that he cannot detect the block, and it
+  // is never shown to her.
+  const blocked = await blockedWith(db, askerId);
+
   const forHer: AnswerForAsker[] = [];
   for (const row of readingOrder(rows, questionId)) {
     // The one visibility rule decides whether his name may still be shown.
     const profileOpen = (await profileAccess(db, askerId, row.answererId, now)) !== "none";
+    const replyShown = !blocked.has(row.answererId);
     forHer.push({
       answerId: row.id,
       answererId: row.answererId,
@@ -407,6 +416,7 @@ export async function getQuestionForAsker(
       pasted: row.pasted,
       readAt: row.readAt,
       decision: row.decision,
+      decidedAt: row.decidedAt,
       timedOut: row.slotReturnedAt !== null,
       tags: row.tags,
       followup:
@@ -414,8 +424,8 @@ export async function getQuestionForAsker(
           ? {
               text: row.followupText,
               askedAt: row.followupAskedAt,
-              reply: row.followupReply,
-              repliedAt: row.followupRepliedAt,
+              reply: replyShown ? row.followupReply : null,
+              repliedAt: replyShown ? row.followupRepliedAt : null,
             }
           : null,
       introduction:
@@ -470,9 +480,13 @@ export async function myQuestions(db: Db, askerId: string, now: Date): Promise<M
 /**
  * Exactly the sentence answerers would be shown about her, so she can see it
  * before she posts. Null if she has no profile yet.
+ *
+ * `at` is the moment the stub describes: now, for a question not yet posted;
+ * the moment it was posted, for one already asked, which is what its
+ * answerers were shown (see `stubFor`).
  */
-export async function stubPreview(db: Db, askerId: string, showLanguages: boolean, now: Date): Promise<string | null> {
+export async function stubPreview(db: Db, askerId: string, showLanguages: boolean, at: Date): Promise<string | null> {
   const asker = await findMember(db, askerId);
   if (asker === null) return null;
-  return stubFor(asker, showLanguages, now);
+  return stubFor(asker, showLanguages, at);
 }

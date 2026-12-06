@@ -17,6 +17,16 @@ export function targetFields(target: BlockReportTarget): { kind: BlockReportTarg
   return target.kind === "member" ? { kind: "member", id: target.memberId } : { kind: "answer", id: target.answerId };
 }
 
+/**
+ * The introduction a report from a conversation is about, read back from its
+ * hidden field. Null when there is none or it is not shaped like an id; the
+ * server checks that it really is between the two people before keeping it.
+ */
+export function introductionFromForm(formData: FormData): string | null {
+  const id = formData.get("introductionId");
+  return looksLikeId(id) ? id : null;
+}
+
 /** Reads the target back from a submitted form. Null when the fields are missing or have been altered. */
 export function targetFromForm(formData: FormData): BlockReportTarget | null {
   const kind = formData.get("targetKind");

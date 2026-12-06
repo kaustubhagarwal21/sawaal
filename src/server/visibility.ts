@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, or } from "drizzle-orm";
 
 import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import type { Decision, IntroductionStatus } from "@/config/options";
@@ -162,12 +162,35 @@ export type SeenByEntry = {
   answerId: string;
   /** Present when there is an introduction that could be withdrawn or closed. */
   introductionId: string | null;
-  /** The last time this person actually opened my profile, if ever. */
+  /**
+   * The last time this person opened my profile since this line began. Always
+   * null on a line that does not name its viewer: someone opens a profile, not
+   * a question, so one shared time on two of her lines would tell me that both
+   * questions came from the same person.
+   */
   lastOpenedAt: Date | null;
 };
 
 /** A line before the checks: the viewer's id is needed to check and date it, and is dropped unless they are named. */
 type Candidate = Omit<SeenByEntry, "viewerId" | "lastOpenedAt"> & { viewer: string; named: boolean };
+
+/**
+ * When `viewerId` last opened `subjectId`'s profile, counting only opens at or
+ * after `since`. An open from before the line began belongs to an earlier
+ * chapter between the two (another question, an introduction that ended) and
+ * says nothing about this one.
+ */
+async function lastOpenedSince(db: Db, viewerId: string, subjectId: string, since: Date): Promise<Date | null> {
+  const opened = await db
+    .select({ at: profileViews.at })
+    .from(profileViews)
+    .where(
+      and(eq(profileViews.viewerId, viewerId), eq(profileViews.subjectId, subjectId), gte(profileViews.at, since)),
+    )
+    .orderBy(desc(profileViews.at))
+    .limit(1);
+  return opened[0]?.at ?? null;
+}
 
 /**
  * The mirror of `profileAccess`: everyone who can see my profile right now,
@@ -253,17 +276,11 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
   const visible: SeenByEntry[] = [];
   for (const { viewer, named, ...entry } of entries) {
     if ((await profileAccess(db, viewer, userId, now)) === "none") continue;
-    const opened = await db
-      .select({ at: profileViews.at })
-      .from(profileViews)
-      .where(and(eq(profileViews.viewerId, viewer), eq(profileViews.subjectId, userId)))
-      .orderBy(desc(profileViews.at))
-      .limit(1);
     visible.push({
       ...entry,
       viewerId: named ? viewer : null,
       viewerName: named ? entry.viewerName : null,
-      lastOpenedAt: opened[0]?.at ?? null,
+      lastOpenedAt: named ? await lastOpenedSince(db, viewer, userId, entry.since) : null,
     });
   }
 

@@ -57,6 +57,7 @@ function anAnswer(overrides: Partial<AnswerForAsker> = {}): AnswerForAsker {
     pasted: false,
     readAt: null,
     decision: null,
+    decidedAt: null,
     timedOut: false,
     tags: [],
     followup: null,

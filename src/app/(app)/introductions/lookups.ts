@@ -3,7 +3,7 @@ import "server-only";
 import { and, desc, eq } from "drizzle-orm";
 
 import type { Db } from "@/db";
-import { blocks, introductions } from "@/db/schema";
+import { introductions } from "@/db/schema";
 
 /**
  * Small reads the introduction screens need and the server modules do not
@@ -39,16 +39,7 @@ export async function myAnswerIntroducedBy(db: Db, userId: string, askerId: stri
   return rows[0]?.answerId ?? null;
 }
 
-/**
- * Have I blocked this person? Only my own blocks are looked at, never
- * whether they blocked me, which would tell me something they chose not to.
- * Used so that a profile I have just blocked says so instead of vanishing.
- */
-export async function haveIBlocked(db: Db, userId: string, otherId: string): Promise<boolean> {
-  const rows = await db
-    .select({ blockedId: blocks.blockedId })
-    .from(blocks)
-    .where(and(eq(blocks.blockerId, userId), eq(blocks.blockedId, otherId)))
-    .limit(1);
-  return rows.length > 0;
-}
+// There is deliberately no "have I blocked this person?" here. A writer can
+// block the person who asked without ever learning who she is (through his
+// own answer), so a page that answered that question for any id he typed
+// would tell him exactly who she was.

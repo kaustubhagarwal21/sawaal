@@ -10,7 +10,7 @@ import { SheetSkeleton } from "@/components/ui/Skeleton";
 import { memberContext } from "@/server/context";
 import { getProfileFor, type ProfileView } from "@/server/profiles";
 
-import { haveIBlocked, myAnswerIntroducedBy } from "../../introductions/lookups";
+import { myAnswerIntroducedBy } from "../../introductions/lookups";
 import { ProfileCard } from "../ProfileCard";
 
 export const metadata: Metadata = { title: "Profile" };
@@ -36,14 +36,12 @@ async function Person({ params }: { params: PageProps<"/person/[id]">["params"] 
   const { id } = await params;
   if (!looksLikeId(id)) notFound();
 
+  // Every profile this member may not see is not found, whatever the
+  // reason. A page that said "you blocked this person" would let a writer who
+  // blocked an unnamed asker through his answer try ids until it confirmed
+  // who she was.
   const view = await getProfileFor(db, member.userId, id, now, { recordView: true });
-  if (!view) {
-    // Someone this member has just blocked says so, rather than turning into
-    // "not found" under the menu that did it. Anyone else who cannot be seen
-    // is not found, without saying why.
-    if (await haveIBlocked(db, member.userId, id)) return <Blocked />;
-    notFound();
-  }
+  if (!view) notFound();
 
   if (view.access === "self") {
     return (
@@ -89,15 +87,4 @@ function titleSentence(view: ProfileView): string {
   return view.access === "intro"
     ? "This is what they chose to show before you say yes. The rest appears if you do."
     : "Nobody is listed here. You can see this profile because of a question and an answer between you, and only for as long as that lasts.";
-}
-
-function Blocked() {
-  return (
-    <>
-      <PageTitle title="Blocked">You blocked this person. Neither of you can see the other here any more.</PageTitle>
-      <Link href="/introductions" className="link">
-        Go to your introductions
-      </Link>
-    </>
-  );
 }

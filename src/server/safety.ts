@@ -221,6 +221,21 @@ export async function reportMember(
   input: ReportInput,
   now: Date,
 ): Promise<Result<{ reportId: string; hiddenNow: boolean }, ReportError>> {
+  return fileReport(db, reporterId, input, { mayHideAtOnce: true }, now);
+}
+
+/**
+ * Checks and stores a report. `mayHideAtOnce` is false when the reporter must
+ * not be able to take a profile down before a person has looked: the report
+ * is then filed for review like any other, whatever its category.
+ */
+async function fileReport(
+  db: Db,
+  reporterId: string,
+  input: ReportInput,
+  options: { mayHideAtOnce: boolean },
+  now: Date,
+): Promise<Result<{ reportId: string; hiddenNow: boolean }, ReportError>> {
   const { subjectId, category } = input;
   const details = input.details.trim();
   const introductionId = input.introductionId ?? null;
@@ -248,7 +263,7 @@ export async function reportMember(
     return fail("no_contact", "You can report only someone you have been in contact with here.");
   }
 
-  const hiddenNow = AUTO_HIDE_CATEGORIES.includes(category);
+  const hiddenNow = options.mayHideAtOnce && AUTO_HIDE_CATEGORIES.includes(category);
   const reportId = await db.transaction(async (tx) => {
     const [report] = await tx
       .insert(reports)
@@ -275,8 +290,11 @@ export async function reportMember(
   return { ok: true, reportId, hiddenNow };
 }
 
-/** A report made through an answer: everything but the person, whom the server finds. */
-export type ReportByAnswerInput = Omit<ReportInput, "subjectId">;
+/**
+ * A report made through an answer: everything but the person and the
+ * introduction, both of which the server works out from the answer.
+ */
+export type ReportByAnswerInput = Omit<ReportInput, "subjectId" | "introductionId">;
 
 /**
  * Reports the person who asked the question an answer of mine replies to.
@@ -284,6 +302,16 @@ export type ReportByAnswerInput = Omit<ReportInput, "subjectId">;
  * As with `blockByAnswer`, the writer names his own answer and never learns
  * who asked: the result has the shape of `reportMember`'s, and an answer that
  * is not his is refused exactly like one that does not exist.
+ *
+ * If she has never introduced herself to him, he has seen nothing of her but
+ * her question, so nothing she did can call for hiding her before a person
+ * has looked. The report is filed for review and nothing is hidden: otherwise
+ * anyone could take an asker's profile and question down by answering it,
+ * and watch the question vanish to learn that it worked.
+ *
+ * The introduction the report is about is the one made through this answer,
+ * if there is one, found here rather than taken from the form. Carrying it
+ * means an upheld report can return the fee he paid for it.
  */
 export async function reportByAnswer(
   db: Db,
@@ -294,7 +322,25 @@ export async function reportByAnswer(
 ): Promise<Result<{ reportId: string; hiddenNow: boolean }, ReportError | "not_found">> {
   const askerId = await askerOfMyAnswer(db, actorId, answerId);
   if (askerId === null) return fail("not_found", ANSWER_NOT_FOUND);
-  return reportMember(db, actorId, { ...input, subjectId: askerId }, now);
+
+  const throughThisAnswer = await db
+    .select({ id: introductions.id })
+    .from(introductions)
+    .where(eq(introductions.answerId, answerId))
+    .limit(1);
+  const introduced = await db
+    .select({ id: introductions.id })
+    .from(introductions)
+    .where(introductionBetween(actorId, askerId))
+    .limit(1);
+
+  return fileReport(
+    db,
+    actorId,
+    { ...input, subjectId: askerId, introductionId: throughThisAnswer[0]?.id ?? null },
+    { mayHideAtOnce: introduced.length > 0 },
+    now,
+  );
 }
 
 // ------------------------------------------------------ the founder's queue

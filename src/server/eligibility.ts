@@ -92,11 +92,16 @@ export function filtersOf(question: QuestionRow): WhoMayAnswer {
 /**
  * The stub: the one sentence an answerer is told about whoever asked.
  * Built in one place so that her preview and his screen cannot differ.
+ *
+ * `at` is the moment the stub describes her: when the question was posted,
+ * for a question already asked. Her age band must not change while the
+ * question is open, or the day it changed (a new year, with ages counted
+ * from the year of birth) would tell her answerers something more about her.
  */
-export function stubFor(asker: MemberRow, showLanguages: boolean, now: Date): string {
+export function stubFor(asker: MemberRow, showLanguages: boolean, at: Date): string {
   return describeAsker({
     gender: asker.gender,
-    age: ageFrom(asker.birthYear, now),
+    age: ageFrom(asker.birthYear, at),
     cityName: cityName(asker.city),
     languages: showLanguages ? asker.languages : undefined,
   });
@@ -127,7 +132,7 @@ function passesRules(answerer: MemberRow, asker: MemberRow, filters: WhoMayAnswe
 }
 
 /** Everyone this member has blocked, and everyone who has blocked them. A block works in both directions. */
-async function blockedWith(db: Db, memberId: string): Promise<Set<string>> {
+export async function blockedWith(db: Db, memberId: string): Promise<Set<string>> {
   const rows = await db
     .select({ blockerId: blocks.blockerId, blockedId: blocks.blockedId })
     .from(blocks)
@@ -378,7 +383,7 @@ export async function openQuestionsFor(db: Db, answererId: string, now: Date): P
       questionId: question.id,
       text: question.text,
       hint: findCard(question.cardId)?.hint ?? null,
-      stub: stubFor(asker, question.showLanguagesInStub, now),
+      stub: stubFor(asker, question.showLanguagesInStub, question.openedAt),
       answersSoFar: soFar,
       placesLeft: ANSWERS_PER_QUESTION - soFar,
       openedAt: question.openedAt,

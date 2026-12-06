@@ -26,7 +26,8 @@ function entry(input: Partial<SeenByInput> = {}): SeenByInput {
   };
 }
 
-function expectHouseStyle(text: string) {
+function expectHouseStyle(text: string | null) {
+  if (text === null) return;
   expect(text).not.toMatch(/[—!]/);
   expect(text).not.toMatch(/\b(she|he|her|him|his|hers)\b/i);
   expect(text).not.toMatch(/\b(kept|passed)\b/i);
@@ -49,14 +50,13 @@ describe("a person who asked a question I answered and has not introduced themse
     expect(line.actions).toEqual([{ kind: "stop_showing", answerId: ANSWER_ID }]);
   });
 
-  it("says whether and when they opened the profile", () => {
-    const unopened = seenByLine(entry());
-    expect(unopened.hasOpened).toBe(false);
-    expect(unopened.opened).toBe("They have not opened it.");
-
-    const opened = seenByLine(entry({ lastOpenedAt: NOW }));
-    expect(opened.hasOpened).toBe(true);
-    expect(opened.opened).toBe("They opened it on Fri 20 Nov, 5:30 pm.");
+  it("says nothing about opening the profile, even if the server sent a time", () => {
+    for (const lastOpenedAt of [null, NOW]) {
+      const line = seenByLine(entry({ lastOpenedAt }));
+      expect(line.hasOpened).toBe(false);
+      expect(line.opened).toBeNull();
+      for (const text of [line.who, line.sees, line.since]) expect(text).not.toMatch(/opened/i);
+    }
   });
 
   it("says for now when the server gives no end date", () => {
@@ -99,11 +99,12 @@ describe("a person I introduced myself to", () => {
     expect(line.who).toBe("You introduced yourself to Rohit, who answered “Tell me about a place you love”.");
   });
 
-  it("sees everything after a yes, and the conversation can be closed", () => {
+  it("sees everything after a yes, and the introduction can still be withdrawn, or the conversation closed", () => {
     const line = seenByLine(entry({ ...mine, access: "full", lastOpenedAt: NOW }));
     expect(line.sees).toBe("Rohit said yes and can see your whole profile.");
     expect(line.opened).toBe("Rohit opened it on Fri 20 Nov, 5:30 pm.");
     expect(line.actions).toEqual([
+      { kind: "withdraw", introductionId: INTRODUCTION_ID },
       { kind: "close", introductionId: INTRODUCTION_ID },
       { kind: "go", introductionId: INTRODUCTION_ID },
     ]);

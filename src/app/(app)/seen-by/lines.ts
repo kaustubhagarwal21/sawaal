@@ -39,7 +39,8 @@ export type SeenByLine = {
   who: string;
   sees: string;
   since: string;
-  opened: string;
+  /** Null on a line that does not name the person: it says nothing about opening at all. */
+  opened: string | null;
   /** Whether they have opened the profile, for the tick in the margin. */
   hasOpened: boolean;
   actions: SeenByAction[];
@@ -60,10 +61,10 @@ function sentence(text: string): string {
 
 export function seenByLine(entry: SeenByInput): SeenByLine {
   const question = quoted(entry.questionText);
-  const hasOpened = entry.lastOpenedAt !== null;
-  const openedOn = entry.lastOpenedAt ? momentLabel(entry.lastOpenedAt) : "";
 
   // Someone whose question I answered and who has not introduced herself.
+  // Nothing about opening: a person opens a profile, not a question, so one
+  // shared time on two of her lines would tie both questions to one person.
   if (entry.viewerName === null) {
     return {
       key: entry.key,
@@ -71,12 +72,14 @@ export function seenByLine(entry: SeenByInput): SeenByLine {
       who: `The person who asked ${question} can see your profile ${entry.until ? `until ${dayLabel(entry.until)}` : "for now"}.`,
       sees: "They see your whole profile, because you answered their question. You see nothing of theirs.",
       since: `Since you answered on ${dayLabel(entry.since)}.`,
-      opened: hasOpened ? `They opened it on ${openedOn}.` : "They have not opened it.",
-      hasOpened,
+      opened: null,
+      hasOpened: false,
       actions: [{ kind: "stop_showing", answerId: entry.answerId }],
     };
   }
 
+  const hasOpened = entry.lastOpenedAt !== null;
+  const openedOn = entry.lastOpenedAt ? momentLabel(entry.lastOpenedAt) : "";
   const name = nameToStart(entry.viewerName);
   const opened = hasOpened ? `${name} opened it on ${openedOn}.` : `${name} has not opened it.`;
   const go: SeenByAction[] = entry.introductionId ? [{ kind: "go", introductionId: entry.introductionId }] : [];
@@ -95,9 +98,14 @@ export function seenByLine(entry: SeenByInput): SeenByLine {
     };
   }
 
-  // Someone I introduced myself to.
+  // Someone I introduced myself to. A withdrawal is open to me at any time,
+  // while waiting and while talking alike (the server's rule); once we are
+  // talking, closing the conversation is offered too.
   const end: SeenByAction[] = entry.introductionId
-    ? [{ kind: entry.access === "intro" ? "withdraw" : "close", introductionId: entry.introductionId }]
+    ? [
+        { kind: "withdraw", introductionId: entry.introductionId },
+        ...(entry.access === "full" ? [{ kind: "close" as const, introductionId: entry.introductionId }] : []),
+      ]
     : [];
   return {
     key: entry.key,

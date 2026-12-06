@@ -58,7 +58,8 @@ async function QuestionSheet({ params }: { params: Promise<{ id: string }> }) {
 
   const hasAnswers = question.answers.length > 0;
   const [stub, self, mayAskAgain, typicalHours] = await Promise.all([
-    stubPreview(db, member.userId, question.filters.showLanguagesInStub, now),
+    // As its answerers were told: her age band as it was when she posted it.
+    stubPreview(db, member.userId, question.filters.showLanguagesInStub, question.openedAt),
     getProfileFor(db, member.userId, member.userId, now),
     canPostQuestion(db, member.userId, now),
     hasAnswers ? Promise.resolve(null) : typicalHoursToFirstAnswer(db, member.city, now),

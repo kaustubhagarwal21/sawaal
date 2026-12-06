@@ -2,6 +2,7 @@ import "server-only";
 
 import { eq } from "drizzle-orm";
 
+import { DEMO_MODE } from "@/config/demo";
 import type { Db } from "@/db";
 import { users } from "@/db/schema";
 
@@ -51,6 +52,10 @@ export async function createAccount(db: Db, account: NewAccount): Promise<Create
  * Returns the user when the email and password match, otherwise null.
  * Callers show one message for both failures so that nobody can use the
  * sign-in form to find out which emails have accounts.
+ *
+ * A demo persona's account opens only while the app runs as a demonstration.
+ * The personas share a password printed on the sign-in screen, so outside
+ * demo mode that password must open nothing, whatever such an account holds.
  */
 export async function checkCredentials(db: Db, email: string, password: string): Promise<SessionUser | null> {
   const rows = await db
@@ -61,5 +66,6 @@ export async function checkCredentials(db: Db, email: string, password: string):
   const user = rows[0];
   if (!user) return null;
   if (!(await verifyPassword(password, user.passwordHash))) return null;
+  if (user.isDemo && !DEMO_MODE) return null;
   return { id: user.id, email: user.email, displayName: user.displayName, role: user.role, isDemo: user.isDemo };
 }

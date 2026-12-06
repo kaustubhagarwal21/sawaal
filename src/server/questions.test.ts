@@ -465,6 +465,7 @@ describe("reading her question", () => {
         pasted: true,
         readAt: null,
         decision: null,
+        decidedAt: null,
         timedOut: false,
         tags: [],
         followup: null,

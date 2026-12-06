@@ -20,8 +20,13 @@ const HIDES_AT_ONCE = AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY
  * script. Blocking says what it does before it happens, because it cannot
  * be undone. Use `{ kind: "answer", answerId }` when the viewer wrote that
  * answer and is acting against the person who asked it.
+ *
+ * Pass `introductionId` where the menu sits on an introduction with a member
+ * target, so that a report says which introduction it is about and an upheld
+ * one can return a fee paid for it. (For an answer target the server finds
+ * the introduction itself.)
  */
-export function BlockReport({ target }: { target: BlockReportTarget }) {
+export function BlockReport({ target, introductionId }: { target: BlockReportTarget; introductionId?: string }) {
   const { kind, id } = targetFields(target);
   // Several menus can sit on one page (one per answer), so every field id names its target.
   const key = `${kind}-${id}`;
@@ -65,6 +70,9 @@ export function BlockReport({ target }: { target: BlockReportTarget }) {
           </p>
           <ActionForm action={reportAction} className="mt-3 space-y-4">
             {hidden}
+            {introductionId !== undefined && target.kind === "member" ? (
+              <input type="hidden" name="introductionId" value={introductionId} />
+            ) : null}
             <SelectField id={`report-category-${key}`} name="category" label="What happened" required defaultValue="">
               <option value="" disabled>
                 Choose one

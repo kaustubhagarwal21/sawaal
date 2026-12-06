@@ -9,6 +9,7 @@ import { SubmitButton } from "@/components/ui/SubmitButton";
 import { ANSWER_TAG_LABELS, ANSWER_TAGS } from "@/config/options";
 import { FOLLOWUP_MAX_CHARS, FOLLOWUP_REPLY_HOURS, OPENING_LINE_MAX_CHARS, TAG_SUPPRESSION_MIN } from "@/config/rules";
 import { FOLLOWUP_PRESETS } from "@/content/question-cards";
+import { decisionCanChange } from "@/server/answers";
 import { DEFAULT_OPENING_LINE } from "@/server/introductions";
 import { firstNameOf } from "@/server/profiles";
 import type { AnswerForAsker } from "@/server/questions";
@@ -95,6 +96,7 @@ export function AnswerRow({
         firstName={firstName}
         introductionsLeft={introductionsLeft}
         preview={preview}
+        now={now}
       />
     </MarginRow>
   );
@@ -145,12 +147,14 @@ function Actions({
   firstName,
   introductionsLeft,
   preview,
+  now,
 }: {
   answer: AnswerForAsker;
   state: AnswerState;
   firstName: string | null;
   introductionsLeft: number;
   preview: IntroPreview | null;
+  now: Date;
 }) {
   const blockReport = <BlockReport target={{ kind: "member", memberId: answer.answererId }} />;
   // An answer that went back to its writer can no longer be decided on or tagged.
@@ -158,7 +162,9 @@ function Actions({
 
   const mayIntroduce = canIntroduce(answer, introductionsLeft);
   const mayFollowUp = canAskFollowup(answer);
-  const mayDecide = state === "undecided" || state === "kept";
+  // A keep can become a pass only within the days it lasts; the server refuses a change after that.
+  const mayDecide =
+    state === "undecided" || (state === "kept" && decisionCanChange(answer.decidedAt, now));
 
   return (
     <div className="mt-3 space-y-2 pb-2">
@@ -288,16 +294,16 @@ function FollowupDisclosure({ answerId }: { answerId: string }) {
   );
 }
 
-/** One-tap tags. Each tap turns one tag on or off and keeps the others as they were. */
+/**
+ * One-tap tags. Each tap sends only the tag tapped; the server turns it on or
+ * off against the tags it holds and keeps the others as they were.
+ */
 function TagDisclosure({ answerId, tags }: { answerId: string; tags: readonly string[] }) {
   return (
     <details className="open:basis-full">
       <summary className={buttonClass("quiet", true, SUMMARY_LOOK)}>{tags.length > 0 ? "Change tags" : "Add a tag"}</summary>
       <ActionForm action={tagAction} className="mt-2">
         <input type="hidden" name="answerId" value={answerId} />
-        {tags.map((tag) => (
-          <input key={tag} type="hidden" name="current" value={tag} />
-        ))}
         <div className="flex flex-wrap gap-2">
           {ANSWER_TAGS.map((tag) => (
             <TagButton key={tag} tag={tag} label={ANSWER_TAG_LABELS[tag]} pressed={tags.includes(tag)} />

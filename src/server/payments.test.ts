@@ -223,9 +223,46 @@ describe("the refund when no reply comes", () => {
     expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 1))).toBe(0);
   });
 
-  it("leaves alone a conversation that is no longer open", async () => {
-    const { db, introduction } = await paidAndOpen();
-    await db.update(introductions).set({ status: "closed", endedAt: NOW }).where(eq(introductions.id, introduction.id));
+  it("leaves alone a conversation he ended, or one the service ended", async () => {
+    for (const endedBy of ["him", "nobody"] as const) {
+      const { db, rohit, introduction } = await paidAndOpen();
+      await db
+        .update(introductions)
+        .set({ status: "closed", endedAt: NOW, endedBy: endedBy === "him" ? rohit.id : null })
+        .where(eq(introductions.id, introduction.id));
+
+      expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 1))).toBe(0);
+      expect((await db.select().from(orders))[0].status).toBe("paid");
+    }
+  });
+
+  it("returns the fee when she closed the conversation herself without ever writing, once the days have passed", async () => {
+    const { db, asker, introduction } = await paidAndOpen();
+    await db
+      .update(introductions)
+      .set({ status: "closed", endedAt: addDays(NOW, 2), endedBy: asker.id })
+      .where(eq(introductions.id, introduction.id));
+
+    expect(await settleRefunds(db, addHours(addDays(NOW, REFUND_IF_SILENT_DAYS), -1))).toBe(0);
+    expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS))).toBe(1);
+    expect((await db.select().from(orders))[0]).toMatchObject({
+      status: "refunded",
+      refundReason: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
+    });
+  });
+
+  it("keeps the fee when she wrote after his yes and then closed the conversation", async () => {
+    const { db, asker, introduction } = await paidAndOpen();
+    await db.insert(messages).values({
+      introductionId: introduction.id,
+      senderId: asker.id,
+      body: "Hello.",
+      createdAt: addDays(NOW, 1),
+    });
+    await db
+      .update(introductions)
+      .set({ status: "closed", endedAt: addDays(NOW, 2), endedBy: asker.id })
+      .where(eq(introductions.id, introduction.id));
 
     expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 1))).toBe(0);
     expect((await db.select().from(orders))[0].status).toBe("paid");
