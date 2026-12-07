@@ -1,3 +1,5 @@
+import { AFTER_DELETION, DELETE_PHRASE } from "../src/app/(app)/account/delete-phrase";
+
 import { expect, screen, test } from "./support";
 
 /**
@@ -68,4 +70,20 @@ test("a new visitor signs up, joins with a demo record and reaches home", async 
   await page.waitForURL(/\/home$/, { timeout: 60_000 });
   await expect(page.getByRole("heading", { level: 1 }).first()).toBeVisible();
   await screen(page, "visitor-08-home");
+
+  // An account of her own can be deleted. She lands on the front page, signed out, and is told it is done.
+  await page.goto("/account");
+  await page.getByLabel(`Type “${DELETE_PHRASE}” to confirm`).fill(DELETE_PHRASE);
+  await page.getByRole("button", { name: "Delete my account" }).click();
+  await page.waitForURL((url) => url.pathname === "/" && url.search === AFTER_DELETION.slice(1));
+  await expect(page.getByText("Your account has been deleted, and you are signed out.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Sign in", exact: true })).toBeVisible();
+  await screen(page, "visitor-09-deleted");
+
+  // The account is really gone: its address and password no longer sign anyone in.
+  await page.goto("/login");
+  await page.getByLabel("Email address", { exact: true }).fill(email);
+  await page.getByLabel("Password", { exact: true }).fill("a long test password");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByText("That email address and password do not match an account.")).toBeVisible();
 });

@@ -1,22 +1,28 @@
 import Link from "next/link";
+import { Suspense } from "react";
 
-import { Blank, MarginNote, Simulated, Stamp, Tick } from "@/components/ui/Marks";
+import { Blank, MarginNote, Notice, Simulated, Stamp, Tick } from "@/components/ui/Marks";
 import { MarginRow, Sheet, Written } from "@/components/ui/Paper";
 import { SubmitButton } from "@/components/ui/SubmitButton";
 import { APP_NAME, TAGLINE, TAGLINE_ENGLISH } from "@/config/brand";
 import { DEMO_MODE } from "@/config/demo";
 import { ANSWERS_PER_QUESTION } from "@/config/rules";
 import { signInAsPersonaAction } from "@/server/auth/actions";
+import { getCurrentUser } from "@/server/auth/current-user";
 
+import { DELETED_FLAG } from "../(app)/account/delete-phrase";
 import { BoardStrip } from "./board/BoardStrip";
 
 /**
  * The front page. It opens on the sentence every new member reads first,
  * because that sentence is the product: nobody is listed.
  */
-export default function LandingPage() {
+export default function LandingPage(props: PageProps<"/">) {
   return (
     <div>
+      <Suspense fallback={null}>
+        <AccountDeleted searchParams={props.searchParams} />
+      </Suspense>
       <h1 className="text-[2.75rem] leading-[1.05] sm:text-[3.75rem]">
         Seen by <Blank>0</Blank> people
       </h1>
@@ -121,6 +127,31 @@ export default function LandingPage() {
         </Link>
         .
       </p>
+    </div>
+  );
+}
+
+/**
+ * Deleting an account ends on this page, signed out, with a flag in the
+ * address (see `AFTER_DELETION`). The flag says nothing about who it was, so
+ * the page only confirms that it is done. Someone signed in who opens the
+ * same address is told nothing: it cannot be about them.
+ */
+async function AccountDeleted({ searchParams }: { searchParams: PageProps<"/">["searchParams"] }) {
+  const flag = (await searchParams)[DELETED_FLAG.name];
+  if (flag !== DELETED_FLAG.value) return null;
+  if (await getCurrentUser()) return null;
+
+  return (
+    <div className="mb-8">
+      <Notice>
+        Your account has been deleted, and you are signed out. The few records a deletion leaves, each stripped of your
+        identity, are listed on the{" "}
+        <Link href="/legal/privacy" className="link">
+          privacy page
+        </Link>
+        .
+      </Notice>
     </div>
   );
 }

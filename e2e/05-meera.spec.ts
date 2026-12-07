@@ -1,3 +1,4 @@
+import { DELETE_PHRASE } from "../src/app/(app)/account/delete-phrase";
 import { ANSWERS_PER_QUESTION } from "../src/config/rules";
 
 import { expect, openDoor, resetDemo, screen, test } from "./support";
@@ -50,6 +51,16 @@ test("Meera's own pages: profile, account, notices and Seen by", async ({ page }
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your account");
   await expect(page.locator("h2#this-account")).toBeVisible();
   await screen(page, "meera-07-account");
+
+  // A shared demo persona cannot be deleted: the form shows the server's own sentence, and she stays signed in.
+  await page.getByLabel(`Type “${DELETE_PHRASE}” to confirm`).fill(DELETE_PHRASE);
+  const deleteForm = page.locator("form", { has: page.getByRole("button", { name: "Delete my account" }) });
+  await deleteForm.getByRole("button", { name: "Delete my account" }).click();
+  await expect(deleteForm.getByRole("alert")).toHaveText(
+    "This is a shared demo account, so it cannot be deleted. An account you create for yourself can be deleted at any time.",
+  );
+  await expect(page).toHaveURL(/\/account$/);
+  await screen(page, "meera-07b-account-not-deleted");
 
   await page.goto("/outbox");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your notices");

@@ -1,5 +1,8 @@
 import { expect, letAnEveningPass, openDoor, resetDemo, screen, test } from "./support";
 
+/** How many open questions his home lists before folding the rest away (OPEN_QUESTIONS_SHOWN in AnswererHome.tsx). */
+const QUESTIONS_LISTED = 6;
+
 /**
  * The answering side: Rohit has a place and one answer left this week. He
  * sees the questions open to him (each with only the stub about who asked),
@@ -14,7 +17,19 @@ test("Rohit sees his allowance and the open questions, answers one, and reads hi
   await expect(page.getByText(/You have\s*1\s*answer left this week\./)).toBeVisible();
   const open = page.getByRole("link", { name: "Answer this question" });
   await expect(open.first()).toBeVisible();
+
+  // Six questions are listed, the fewest answers first; the others wait behind "Show all", so the page stays short on a phone.
+  const listed = open.filter({ visible: true });
+  const showAll = page.locator("main summary", { hasText: /^Show all \d+ open questions$/ });
+  await expect(showAll).toBeVisible();
+  const total = Number(/\d+/.exec(await showAll.innerText())?.[0]);
+  expect(total).toBeGreaterThan(QUESTIONS_LISTED);
+  await expect(listed).toHaveCount(QUESTIONS_LISTED);
   await screen(page, "rohit-01-home");
+
+  await showAll.click();
+  await expect(listed).toHaveCount(total);
+  await screen(page, "rohit-01b-all-open-questions");
 
   await open.first().click();
   await page.waitForURL(/\/answer\/[0-9a-f-]{36}$/);

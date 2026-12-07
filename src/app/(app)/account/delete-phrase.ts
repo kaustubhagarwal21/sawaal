@@ -18,3 +18,11 @@ export const DELETE_PHRASE = "delete my account";
 export function confirmsDeletion(typed: string): boolean {
   return typed.trim().replace(/\s+/g, " ").toLowerCase() === DELETE_PHRASE;
 }
+
+/**
+ * Where a member lands once the account is deleted: the front page, signed
+ * out, with a flag in the address that says only that, and nothing about who
+ * it was. The front page reads the flag and says that it is done.
+ */
+export const DELETED_FLAG = { name: "account", value: "deleted" } as const;
+export const AFTER_DELETION = `/?${DELETED_FLAG.name}=${DELETED_FLAG.value}`;

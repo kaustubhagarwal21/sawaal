@@ -82,6 +82,20 @@ export async function openDoor(page: Page, from: "/" | "/login", button: string)
   await page.waitForURL(/\/(home|founder)$/, { timeout: 90_000 });
 }
 
+/**
+ * Signs in with an email address and password on the sign-in page and waits
+ * for home. Every demo persona, not only the five with a door, can sign in
+ * this way with the shared demo password printed on that page.
+ */
+export async function signInWithPassword(page: Page, email: string, password: string): Promise<void> {
+  await page.goto("/login");
+  await page.getByLabel("Email address", { exact: true }).fill(email);
+  // Exact: the section around the form is called "Or sign in with a password".
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.waitForURL(/\/home$/, { timeout: 90_000 });
+}
+
 /** The strip across the top of every signed-in screen in the demo. */
 export function demoBar(page: Page): Locator {
   return page.getByRole("complementary", { name: "Demonstration" });

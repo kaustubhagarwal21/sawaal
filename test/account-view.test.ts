@@ -20,7 +20,7 @@ import {
   type ConsentFacts,
 } from "@/app/(app)/account/account-view";
 import { dateLabel, isoDay, momentLabel } from "@/app/(app)/account/dates";
-import { DELETE_PHRASE, confirmsDeletion } from "@/app/(app)/account/delete-phrase";
+import { AFTER_DELETION, DELETED_FLAG, DELETE_PHRASE, confirmsDeletion } from "@/app/(app)/account/delete-phrase";
 import {
   INTRODUCTION_FEE_INR,
   NO_RESPONSE_LOCKOUT_DAYS,
@@ -346,6 +346,12 @@ describe("deleting an account", () => {
     const rejoin = STAYS.find((item) => item.what.includes("eLitmus record"));
     expect(rejoin?.what).toContain("whether you were suspended");
     expect(rejoin?.why).toContain("must not undo a ban or a block");
+  });
+
+  it("ends on the front page with a flag that says only that an account was deleted", () => {
+    const landing = new URL(AFTER_DELETION, "https://example.test");
+    expect(landing.pathname).toBe("/");
+    expect([...landing.searchParams]).toEqual([[DELETED_FLAG.name, DELETED_FLAG.value]]);
   });
 });
 
