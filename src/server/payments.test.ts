@@ -12,6 +12,7 @@ import { addDays, addHours } from "@/lib/time";
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
 import { chargeIntroductionFee, feeFor, ordersFor, settleRefunds } from "./payments";
+import { REFUND_REASONS } from "./refunds";
 
 /**
  * A new asker introduces herself to `answererId`. Each introduction needs its
@@ -151,6 +152,23 @@ describe("taking the fee (simulated)", () => {
     expect(await db.select().from(orders)).toEqual([]);
   });
 
+  it("refuses, and writes nothing, for an introduction no longer waiting for his yes", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const open = await introductionTo(db, rohit.id, { status: "open", feeBasis: "paid", respondedAt: NOW });
+    const ended = await introductionTo(db, rohit.id, { status: "withdrawn" });
+    const timedOut = await introductionTo(db, rohit.id, { createdAt: addDays(NOW, -4) });
+
+    for (const { introduction } of [open, ended, timedOut]) {
+      expect(await chargeIntroductionFee(db, rohit.id, introduction.id, "success", NOW)).toMatchObject({
+        ok: false,
+        error: "not_waiting",
+      });
+    }
+    expect(await chargeIntroductionFee(db, rohit.id, "not-an-id", "success", NOW)).toMatchObject({ error: "not_yours" });
+    expect(await db.select().from(orders)).toEqual([]);
+  });
+
   it("never charges twice for one introduction", async () => {
     const db = await createTestDb();
     const rohit = await makeAnswerer(db);
@@ -236,20 +254,23 @@ describe("the refund when no reply comes", () => {
     }
   });
 
-  it("returns the fee when she closed the conversation herself without ever writing, once the days have passed", async () => {
-    const { db, asker, introduction } = await paidAndOpen();
-    await db
-      .update(introductions)
-      .set({ status: "closed", endedAt: addDays(NOW, 2), endedBy: asker.id })
-      .where(eq(introductions.id, introduction.id));
+  it.each(["closed", "withdrawn"] as const)(
+    "returns the fee, whatever the timing, when she %s it herself without ever writing",
+    async (status) => {
+      const { db, asker, introduction } = await paidAndOpen();
+      await db
+        .update(introductions)
+        .set({ status, endedAt: addDays(NOW, 2), endedBy: asker.id })
+        .where(eq(introductions.id, introduction.id));
 
-    expect(await settleRefunds(db, addHours(addDays(NOW, REFUND_IF_SILENT_DAYS), -1))).toBe(0);
-    expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS))).toBe(1);
-    expect((await db.select().from(orders))[0]).toMatchObject({
-      status: "refunded",
-      refundReason: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
-    });
-  });
+      // Ending it is not a reply: the fee goes back at once, not after the days of silence.
+      expect(await settleRefunds(db, addDays(NOW, 2))).toBe(1);
+      expect((await db.select().from(orders))[0]).toMatchObject({
+        status: "refunded",
+        refundReason: REFUND_REASONS.endedWithoutReply,
+      });
+    },
+  );
 
   it("keeps the fee when she wrote after his yes and then closed the conversation", async () => {
     const { db, asker, introduction } = await paidAndOpen();

@@ -20,7 +20,7 @@ import {
   privacySaved,
 } from "./account-view";
 import { accountContext } from "./context";
-import { DELETE_PHRASE, confirmsDeletion } from "./delete-phrase";
+import { AFTER_DELETION, DELETE_PHRASE, confirmsDeletion } from "./delete-phrase";
 import { textField, ticked } from "./form-fields";
 
 /**
@@ -63,10 +63,12 @@ export async function addToAvoidListAction(_previous: FormState, formData: FormD
 }
 
 export async function clearAvoidListAction(): Promise<FormState> {
-  const { db, user } = await accountContext();
-  await clearAvoidList(db, user.id);
+  const { db, user, now } = await accountContext();
+  await clearAvoidList(db, user.id, now);
   refresh();
-  return done("Cleared. Your avoid list is empty.");
+  return done(
+    "Cleared. Your avoid list is empty. Questions that were already open are no longer shown to you; new ones are, as usual.",
+  );
 }
 
 /** Withdrawing a consent, or giving it again. The button pressed says which. */
@@ -133,5 +135,5 @@ export async function deleteAccountAction(_previous: FormState, formData: FormDa
 
   // The account and its sessions have gone; the cookie that pointed at one goes too.
   await endSession();
-  redirect("/");
+  redirect(AFTER_DELETION);
 }

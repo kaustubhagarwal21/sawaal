@@ -859,3 +859,92 @@ describe("returning the slot of an answer that was not read in time", () => {
     expect(await returnUnreadSlots(db, later)).toBe(0);
   });
 });
+
+describe("an answer whose days are up, before the job has written its slot back", () => {
+  async function waitedTooLong() {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    const question = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -UNREAD_RETURN_DAYS - 1) });
+    const answer = await makeAnswer(db, question.id, rohit.id, { createdAt: addDays(NOW, -UNREAD_RETURN_DAYS) });
+    return { db, ananya, rohit, question, answer };
+  }
+
+  it("is not read in time for both of them: she can no longer decide on it, tag it or pass it", async () => {
+    const { db, ananya, rohit, question, answer } = await waitedTooLong();
+    expect((await findAnswer(db, answer.id)).slotReturnedAt).toBeNull();
+
+    expect(await decideAnswer(db, ananya.id, answer.id, { decision: "keep" }, NOW)).toMatchObject({
+      ok: false,
+      error: "timed_out",
+      message: expect.stringContaining("not read in time"),
+    });
+    expect(await tagAnswer(db, ananya.id, answer.id, "funny", NOW)).toMatchObject({ ok: false, error: "timed_out" });
+    expect(await passTheRest(db, ananya.id, question.id, NOW)).toEqual({ ok: true, passed: 0 });
+    expect(await findAnswer(db, answer.id)).toMatchObject({ decision: null, readAt: null, tags: [] });
+    expect(await noticesTo(db, rohit.id)).toHaveLength(0);
+
+    expect((await myAnswers(db, rohit.id, NOW))[0].state).toBe("not_read_in_time");
+    // An hour earlier it was still waiting to be read.
+    expect((await myAnswers(db, rohit.id, addHours(NOW, -1)))[0].state).toBe("waiting");
+  });
+});
+
+describe("a suspended member", () => {
+  it("cannot decide, tag, pass the rest or ask a follow-up as an asker, and nobody is told anything", async () => {
+    const { db, ananya, rohit, question, answer } = await kept();
+    const imran = await makeAnswerer(db, { name: "Imran" });
+    const other = await makeAnswer(db, question.id, imran.id);
+    await db.update(members).set({ status: "suspended" }).where(eq(members.userId, ananya.id));
+
+    const results = [
+      await decideAnswer(db, ananya.id, other.id, { decision: "pass" }, NOW),
+      await tagAnswer(db, ananya.id, other.id, "funny", NOW),
+      await passTheRest(db, ananya.id, question.id, NOW),
+      await askFollowup(db, ananya.id, answer.id, "What happened next?", NOW),
+    ];
+    for (const result of results) expect(result).toMatchObject({ ok: false, error: "suspended" });
+
+    expect(await findAnswer(db, other.id)).toMatchObject({ decision: null, tags: [] });
+    expect((await findAnswer(db, answer.id)).followupText).toBeNull();
+    expect(await noticesTo(db, imran.id)).toHaveLength(0);
+    expect((await noticesTo(db, rohit.id)).map((notice) => notice.subject)).toEqual(["Your answer was read"]);
+  });
+
+  it("cannot reply to a follow-up as an answerer, and she is told nothing", async () => {
+    const { db, ananya, rohit, answer } = await kept();
+    await askFollowup(db, ananya.id, answer.id, "What happened next?", NOW);
+    await db.update(members).set({ status: "suspended" }).where(eq(members.userId, rohit.id));
+
+    expect(await replyToFollowup(db, rohit.id, answer.id, "I kept the diary.", addHours(NOW, 1))).toMatchObject({
+      ok: false,
+      error: "suspended",
+    });
+    expect((await findAnswer(db, answer.id)).followupReply).toBeNull();
+    expect(await noticesTo(db, ananya.id)).toHaveLength(0);
+  });
+
+  it("is not a paused one: pausing is a choice not to be seen, not a sanction, so she can still pass the rest", async () => {
+    const { db, ananya, question } = await askedAndAnswered();
+    await db.update(members).set({ status: "paused" }).where(eq(members.userId, ananya.id));
+
+    expect(await passTheRest(db, ananya.id, question.id, NOW)).toEqual({ ok: true, passed: 1 });
+  });
+});
+
+describe("a follow-up and the time left on a keep", () => {
+  it("too_late: is no longer offered once less time is left to introduce herself than a reply may take", async () => {
+    const { db, ananya, answer } = await kept();
+    const keptUntil = addDays(NOW, KEEP_DAYS);
+
+    const tooLate = addHours(keptUntil, -FOLLOWUP_REPLY_HOURS);
+    expect(await askFollowup(db, ananya.id, answer.id, "What happened next?", tooLate)).toMatchObject({
+      ok: false,
+      error: "too_late",
+    });
+    expect((await findAnswer(db, answer.id)).followupText).toBeNull();
+
+    const justInTime = addHours(keptUntil, -FOLLOWUP_REPLY_HOURS - 1);
+    expect(await askFollowup(db, ananya.id, answer.id, "What happened next?", justInTime)).toEqual({ ok: true });
+  });
+});

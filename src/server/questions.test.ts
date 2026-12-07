@@ -13,6 +13,7 @@ import {
   MIN_AGE,
   QUESTION_MIN_CHARS,
   QUESTION_OPEN_DAYS,
+  UNREAD_RETURN_DAYS,
 } from "@/config/rules";
 import { findCard } from "@/content/question-cards";
 import type { Db } from "@/db";
@@ -602,5 +603,48 @@ describe("the stub she previews", () => {
     expect(result.ok).toBe(true);
     const [seenByHim] = await openQuestionsFor(db, rohit.id, NOW);
     expect(seenByHim.stub).toBe(await stubPreview(db, ananya.id, true, NOW));
+  });
+});
+
+describe("reading her question, as things stand", () => {
+  it("names each writer by his first name only, whatever name his account holds", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya Rao" });
+    const rohit = await makeAnswerer(db, { name: "Rohit  Kumar Sharma" });
+    const question = await makeQuestion(db, ananya.id, { openedAt: addHours(NOW, -(FAIR_DRAW_HOURS + 1)) });
+    await makeAnswer(db, question.id, rohit.id);
+
+    const view = await getQuestionForAsker(db, ananya.id, question.id, NOW);
+    expect(view?.answers[0].firstName).toBe("Rohit");
+    expect(JSON.stringify(view)).not.toMatch(/Kumar|Sharma/);
+  });
+
+  it("shows nothing to an asker who is suspended, and still shows her question to one who has paused", async () => {
+    const { db, ananya, rohit } = await oneOfEach();
+    const question = await makeQuestion(db, ananya.id);
+    await makeAnswer(db, question.id, rohit.id);
+
+    await db.update(members).set({ status: "paused" }).where(eq(members.userId, ananya.id));
+    expect(await getQuestionForAsker(db, ananya.id, question.id, NOW)).not.toBeNull();
+
+    await db.update(members).set({ status: "suspended" }).where(eq(members.userId, ananya.id));
+    expect(await getQuestionForAsker(db, ananya.id, question.id, NOW)).toBeNull();
+  });
+
+  it("counts an answer whose days are up as not read in time before the job has run, and does not hold her next question back with it", async () => {
+    const { db, ananya, rohit } = await oneOfEach();
+    // Long enough ago that the question itself no longer takes answers.
+    const question = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -UNREAD_RETURN_DAYS - 1) });
+    await makeAnswer(db, question.id, rohit.id, { createdAt: addDays(NOW, -UNREAD_RETURN_DAYS) });
+
+    const view = await getQuestionForAsker(db, ananya.id, question.id, NOW);
+    expect(view?.answers[0]).toMatchObject({ timedOut: true, profileOpen: false, firstName: null });
+    expect((await myQuestions(db, ananya.id, NOW))[0].undecidedCount).toBe(0);
+    expect(await canPostQuestion(db, ananya.id, NOW)).toEqual({ ok: true });
+
+    // An hour before, it still needed her decision.
+    const justBefore = addHours(NOW, -1);
+    expect((await getQuestionForAsker(db, ananya.id, question.id, justBefore))?.answers[0].timedOut).toBe(false);
+    expect(await canPostQuestion(db, ananya.id, justBefore)).toMatchObject({ ok: false, error: "answers_waiting" });
   });
 });

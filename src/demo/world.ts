@@ -1260,10 +1260,18 @@ function closeConversation(city: City, introduction: Introduction, by: Side): vo
   row.endedBy = (by === "asker" ? introduction.asker : introduction.answerer).member.id;
 }
 
-/** As settleRefunds does: he paid to be answered, and no reply came in time, so the fee goes back. */
+/**
+ * As settleRefunds does: he paid to be answered and she never wrote after his
+ * yes, so the fee goes back. That holds while the conversation is still open,
+ * and equally once she has ended it herself (withdrawn or closed), whenever
+ * she did: ending it is not a reply. If he closed it, nothing goes back.
+ */
 function refundIfSilent(city: City, introduction: Introduction): void {
   const { row, order } = introduction;
-  if (row.status !== "open" || introduction.sheHasReplied || order === null || order.status !== "paid") return;
+  if (introduction.sheHasReplied || order === null || order.status !== "paid") return;
+  const endedByHer =
+    (row.status === "withdrawn" || row.status === "closed") && row.endedBy === introduction.asker.member.id;
+  if (row.status !== "open" && !endedByHer) return;
   refund(city, order, SILENCE_REFUND_REASON);
 }
 

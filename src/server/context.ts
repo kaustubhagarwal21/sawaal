@@ -44,10 +44,15 @@ export async function visitorContext(): Promise<VisitorContext> {
  * Only these readers do it. The demo bar on a signed-in screen is drawn beside
  * the page, so if it caught up as well, it could take the engine's turn while
  * the page read on without waiting; the page's own context catches up instead.
+ *
+ * Reading the Board is not using the demo: it does not count as a visit, and
+ * it never puts the evaluators' personas back after a quiet spell. Otherwise
+ * someone looking at the public numbers would reset the demo for a person
+ * who is part way through it.
  */
 export async function boardContext(): Promise<VisitorContext> {
   const context = await visitorContext();
-  await ensureDemo(context.db, context.now);
+  await ensureDemo(context.db, context.now, { countsAsUse: false });
   return context;
 }
 

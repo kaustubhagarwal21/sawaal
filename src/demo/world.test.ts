@@ -675,7 +675,7 @@ describe("the product's rules, over every row", () => {
     expect(share(replied.length, opened.length)).toBeLessThan(0.97);
   });
 
-  it("a paid fee goes back when she never replies, or when she withdraws within a day of his yes", () => {
+  it("a paid fee goes back when she never replies, even if she ended it herself, or when she withdraws within a day of his yes", () => {
     const silenceReason = `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`;
     const withdrawalReason = `The introduction was withdrawn within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`;
     const offenders: string[] = [];
@@ -688,9 +688,13 @@ describe("the product's rules, over every row", () => {
         (message) => message.senderId === introduction.askerId && t(message.createdAt) <= silentUntil,
       );
       const stillOpenThen = introduction.endedAt === null || t(introduction.endedAt) > silentUntil;
+      // Ending it herself, by withdrawing or closing, is not a reply.
+      const endedByHer =
+        (introduction.status === "withdrawn" || introduction.status === "closed") &&
+        introduction.endedBy === introduction.askerId;
       const withdrawnSoon =
         introduction.status === "withdrawn" && t(introduction.endedAt) - yes <= REFUND_IF_WITHDRAWN_HOURS * HOUR;
-      const owedForSilence = !sheReplied && stillOpenThen && silentUntil <= END;
+      const owedForSilence = !sheReplied && (stillOpenThen || endedByHer) && silentUntil <= END;
 
       if (withdrawnSoon) {
         if (order.status !== "refunded" || t(order.refundedAt) !== t(introduction.endedAt) || order.refundReason !== withdrawalReason) {

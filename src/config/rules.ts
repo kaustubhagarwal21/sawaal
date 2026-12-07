@@ -36,7 +36,10 @@ export const FAIR_DRAW_LOOKBACK_DAYS = 28;
 export const ANSWER_MIN_CHARS = 40;
 export const ANSWER_MAX_CHARS = 400;
 
-/** If an answer has not been decided on by then, its writer gets the slot back. */
+/**
+ * An answer not decided on within this many days was "not read in time": its
+ * writer gets the slot back, and that is all either of them is told about it.
+ */
 export const UNREAD_RETURN_DAYS = 7;
 
 /** A kept answer can still lead to an introduction for this long. */
@@ -120,6 +123,9 @@ export const REFUND_IF_WITHDRAWN_HOURS = 24;
  */
 export const ROLE_RATIO_THRESHOLD = 1.5;
 
+/** A pool smaller than this is too small to call either side scarce, so everyone in it may both ask and answer. */
+export const SMALLEST_POOL_WITH_SIDES = 10;
+
 /** A city opens when this many askers have verified. Below that the allowance would be too thin to be worth anyone's time. */
 export const CITY_OPENS_AT_ASKERS = 60;
 
@@ -157,6 +163,16 @@ export const TAG_LOOKBACK_DAYS = 90;
 /** Periods the Readout and the Board report on, in days. */
 export const REPORT_PERIODS_DAYS = [7, 28] as const;
 
+/**
+ * The Board gives counts of people and of what they did to the nearest this
+ * many, and anything from one up to it as "fewer than" it, so that nobody can
+ * watch the page change to see one person join, leave, read or pay.
+ */
+export const PUBLIC_COUNT_STEP = 5;
+
+/** Money on the Board is given to the nearest this many rupees, for the same reason: one fee must not show. */
+export const PUBLIC_MONEY_STEP_INR = 500;
+
 // --------------------------------------------------------------------- demo
 
 /** "Let an evening pass" moves the demo clock forward by this much. */
@@ -174,3 +190,19 @@ export const TAKEDOWN_HOURS = 2;
 
 /** Days allowed to close any grievance. */
 export const GRIEVANCE_DAYS = 7;
+
+// The four below are set by Indian law and quoted by the policy pages. The
+// product cannot change them; they live here so that every number a page
+// states comes from this one file.
+
+/** Intermediary Rules as amended in February 2026: act on a court or government takedown order within this many hours. */
+export const TAKEDOWN_ORDER_HOURS = 3;
+
+/** What the intimate-image deadline was before that amendment. Quoted only to say it is out of date. */
+export const FORMER_TAKEDOWN_HOURS = 24;
+
+/** CERT-In directions of 28 April 2022: report listed cyber incidents within this many hours of noticing them. */
+export const INCIDENT_REPORT_HOURS = 6;
+
+/** The same directions: keep system logs for this many rolling days, inside India. */
+export const LOG_RETENTION_DAYS = 180;

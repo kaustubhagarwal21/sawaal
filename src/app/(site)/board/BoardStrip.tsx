@@ -38,7 +38,7 @@ async function StripFigures() {
         <Figure value={ratioInWords(board.answerersPerAsker)} label="answerers for every asker" />
         <Figure
           value={percentInWords(board.periods.week.shareRead)}
-          label={`answers read, of those written in the last ${board.periods.week.days} days`}
+          label={`answers read, of those written in the ${board.periods.week.days} days to the end of yesterday`}
         />
         <Figure value={String(allowance)} label={`${plural(allowance, "answer")} for each answerer this week`} />
       </div>

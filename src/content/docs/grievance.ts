@@ -1,9 +1,9 @@
 import { APP_NAME } from "@/config/brand";
 import { AUTO_HIDE_CATEGORIES, REPORT_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
-import { GRIEVANCE_DAYS, TAKEDOWN_HOURS } from "@/config/rules";
+import { FORMER_TAKEDOWN_HOURS, GRIEVANCE_DAYS, TAKEDOWN_HOURS, TAKEDOWN_ORDER_HOURS } from "@/config/rules";
 import { listInWords } from "@/lib/stub";
 
-import { DOCS_UPDATED, OPERATOR, STATUTORY, type Doc } from "./types";
+import { DOCS_UPDATED, OPERATOR, type Doc } from "./types";
 
 /** The report categories that hide a profile at once, in the words the report form uses. */
 const AUTO_HIDE_LABELS = listInWords(AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY_LABELS[category]}"`));
@@ -46,9 +46,9 @@ export const GRIEVANCE_DOC: Doc = {
       paragraphs: [
         `Within ${TAKEDOWN_HOURS} hours: action on a complaint about an intimate image, or about someone pretending to be another person.`,
         `Within ${GRIEVANCE_DAYS} days: every other complaint is closed, one way or the other.`,
-        `Within ${STATUTORY.takedownOrderHours} hours: action on a takedown order from a court or the government.`,
+        `Within ${TAKEDOWN_ORDER_HOURS} hours: action on a takedown order from a court or the government.`,
         "These are the limits in India's Intermediary Rules as amended by rules notified on 10 February 2026 and in force since 20 February 2026. The research for this prototype read them in a law firm's update that reproduces the amended text, not in the official Gazette.",
-        `You may still see ${STATUTORY.formerTakedownHours} hours quoted for intimate images, including in a government procedure note that was written before the amendment. That figure is out of date.`,
+        `You may still see ${FORMER_TAKEDOWN_HOURS} hours quoted for intimate images, including in a government procedure note that was written before the amendment. That figure is out of date.`,
         'Each report in the review queue shows a "due by" time worked out from these limits.',
       ],
     },

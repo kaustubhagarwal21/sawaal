@@ -11,6 +11,7 @@ import { CONSENT_ITEMS, recordConsent } from "./consents";
 import { findMember } from "./facts";
 import { recordEvent } from "./notices";
 import { fail, type Result } from "./result";
+import { inheritTombstone, isBarred } from "./tombstones";
 
 /**
  * SIMULATED. Checking that a member is who they say they are.
@@ -92,7 +93,13 @@ export type ElitmusImport = {
 
 export type Imported = { firstName: string; degree: string; gradYear: number; college: string | null };
 
-type ImportFailure = "no_membership" | "already_verified" | LookUpFailure | "wrong_code" | "missing_required";
+type ImportFailure =
+  | "no_membership"
+  | "already_verified"
+  | LookUpFailure
+  | "wrong_code"
+  | "missing_required"
+  | "barred";
 
 /**
  * Copies the ticked fields from the member's eLitmus record and marks them
@@ -100,6 +107,11 @@ type ImportFailure = "no_membership" | "already_verified" | LookUpFailure | "wro
  *
  * The form's earlier steps are not trusted: the record, the email and the
  * code are all checked again here, because this is the step that writes.
+ *
+ * A record whose earlier account was deleted brings with it what that account
+ * left behind (tombstones.ts): a suspension refuses the join, and everything
+ * else (blocks, fee history, a lockout, reports waiting for review) passes to
+ * the new account in the same transaction as the claim.
  */
 export async function importFromElitmus(
   db: Db,
@@ -124,6 +136,14 @@ export async function importFromElitmus(
     return fail(
       "missing_required",
       "Your name, degree and graduation year are all needed for the eLitmus-verified tick. Your college is optional.",
+    );
+  }
+
+  // Said only to someone who has proved both the record and its code.
+  if (await isBarred(db, found.candidateId)) {
+    return fail(
+      "barred",
+      "The account this eLitmus record verified before was suspended, so it cannot be used to join again. If you believe this is a mistake, write to the Grievance Officer.",
     );
   }
 
@@ -159,6 +179,7 @@ export async function importFromElitmus(
       .where(eq(members.userId, userId));
     // Only the first name is kept: it is all that anyone is ever shown.
     await tx.update(users).set({ displayName: firstName }).where(eq(users.id, userId));
+    await inheritTombstone(tx, userId, found.candidateId, now);
     await recordEvent(tx, { type: "verified", userId, meta: { method: "elitmus" }, now });
 
     return { ok: true, imported: { firstName, degree, gradYear, college } };
@@ -168,7 +189,7 @@ export async function importFromElitmus(
 /**
  * SIMULATED. For people outside the eLitmus base who were invited in. A real
  * service would check an identity document against a selfie here; this
- * prototype simply marks the member as checked, and the screen says so.
+ * prototype marks the member as checked, and the screen says so.
  */
 export async function verifyAsInvited(
   db: Db,

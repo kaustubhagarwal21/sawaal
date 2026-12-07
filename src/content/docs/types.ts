@@ -43,22 +43,6 @@ export const OPERATOR = {
   governingLaw: "[Governing law and courts, to be set by the operating company on legal advice]",
 } as const;
 
-/**
- * Figures the pages quote that are set by Indian law, not chosen by this
- * product. They are kept apart from src/config/rules.ts because the product
- * cannot change them. The decisions page gives the source for each.
- */
-export const STATUTORY = {
-  /** CERT-In directions of 28 April 2022: report listed cyber incidents within this many hours of noticing them. */
-  incidentReportHours: 6,
-  /** The same directions: keep system logs for this many rolling days, inside India. */
-  logRetentionDays: 180,
-  /** Intermediary Rules as amended in February 2026: act on a court or government takedown order within this many hours. */
-  takedownOrderHours: 3,
-  /** What the intimate-image deadline was before that amendment. Quoted only to say it is out of date. */
-  formerTakedownHours: 24,
-} as const;
-
 /** "Rs 149". The same form the rest of the app uses for money. */
 export function rupees(amount: number): string {
   return `Rs ${amount}`;

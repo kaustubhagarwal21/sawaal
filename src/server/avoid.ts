@@ -7,18 +7,25 @@ import { count, eq } from "drizzle-orm";
 import type { Db } from "@/db";
 import { avoidList } from "@/db/schema";
 
+import { recordEvent } from "./notices";
+
 /**
  * The avoid list: people a member never wants to meet here.
  *
  * Hiding from a college, an employer or a home state does not cover an ex, a
  * cousin or a former manager. So a member can list email addresses, and
- * anyone who joins with one of them is never shown that member's questions
- * and can never be introduced to them.
+ * anyone known by one of them is never shown that member's questions and can
+ * never be introduced to them.
  *
- * Only a hash of each address is stored. Reading the table tells you nothing
- * about who is on anyone's list, and the member is told that the list cannot
- * be shown back to them for the same reason.
+ * An address counts for the questions posted after it was added, never for one
+ * already open (src/server/apart.ts says why and applies it). Only a hash of
+ * each address is stored. Reading the table tells you nothing about who is on
+ * anyone's list, and the member is told that the list cannot be shown back to
+ * them for the same reason.
  */
+
+/** The event that dates a cleared list. Questions already open when it happened stay away from the member. */
+export const AVOID_LIST_CLEARED = "avoid_list_cleared";
 
 /**
  * A fixed secret mixed into every hash, so that a copy of the table cannot be
@@ -27,8 +34,13 @@ import { avoidList } from "@/db/schema";
  */
 const PEPPER = process.env.AVOID_LIST_PEPPER ?? "local-development-only";
 
+/** A keyed hash, for anything that must be matched later without being kept: addresses here, and employers in apart.ts. */
+export function keyedHash(text: string): string {
+  return createHash("sha256").update(`${PEPPER}:${text}`).digest("hex");
+}
+
 export function hashEmail(email: string): string {
-  return createHash("sha256").update(`${PEPPER}:${email.trim().toLowerCase()}`).digest("hex");
+  return keyedHash(email.trim().toLowerCase());
 }
 
 /** Adds addresses to a member's list. Adding the same address twice is harmless. Returns the list's new size. */
@@ -48,18 +60,37 @@ export async function avoidListSize(db: Db, ownerId: string): Promise<number> {
   return row.n;
 }
 
-/** The list cannot be shown back (only hashes are kept), so the only edit offered is to clear it. */
-export async function clearAvoidList(db: Db, ownerId: string): Promise<void> {
-  await db.delete(avoidList).where(eq(avoidList.ownerId, ownerId));
+/**
+ * The list cannot be shown back (only hashes are kept), so the only edit
+ * offered is to clear it.
+ *
+ * Clearing must not bring back a question an address was keeping from him:
+ * the question that reappeared would say who had asked it. So the moment is
+ * recorded, and every question that was already open then stops being offered
+ * to him (all of them alike, so that nothing can be read from which); the
+ * questions posted afterwards are offered as usual.
+ */
+export async function clearAvoidList(db: Db, ownerId: string, now: Date): Promise<void> {
+  await db.transaction(async (tx) => {
+    const removed = await tx
+      .delete(avoidList)
+      .where(eq(avoidList.ownerId, ownerId))
+      .returning({ emailHash: avoidList.emailHash });
+    if (removed.length > 0) await recordEvent(tx, { type: AVOID_LIST_CLEARED, userId: ownerId, now });
+  });
 }
 
 type Addressed = { id: string; email: string };
 
 /**
- * Of `others`, the ids that must never meet `me`: anyone who has listed my
- * address, and anyone whose address I have listed. It works in both
- * directions because the person who made the list should not be shown to the
- * person on it either.
+ * Of `others`, the ids that must never meet `me`, by the lists as they stand
+ * now: anyone who has listed my address, and anyone whose address I have
+ * listed. It works in both directions because the person who made the list
+ * should not be shown to the person on it either.
+ *
+ * Questions are judged by the stricter rule in apart.ts, which also looks at
+ * when each address was added. This plain form is for callers outside a
+ * question.
  */
 export async function excludedByAvoidLists(db: Db, me: Addressed, others: readonly Addressed[]): Promise<Set<string>> {
   const excluded = new Set<string>();

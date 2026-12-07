@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, count, eq, gt, isNotNull, isNull, lte } from "drizzle-orm";
+import { and, asc, count, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm";
 
 import { WEEK_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
@@ -87,30 +87,40 @@ export async function answersLeftThisWeek(db: Db, memberId: string, city: string
  * Admits waiting answerers, in the order they joined, for as long as the city
  * has room. Called whenever room may have appeared (a question was asked) and
  * by the demo clock. Returns the ids of those admitted.
+ *
+ * Counting the free places and filling them must not interleave with another
+ * run for the same city, or two runs would each fill the same free places
+ * with different people. So each run first takes a lock named after the
+ * city, held until its transaction ends: a second run waits, then counts
+ * what the first has already done.
  */
 export async function admitWaiting(db: Db, city: string, now: Date): Promise<string[]> {
-  const numbers = await cityNumbers(db, city, now);
-  const free = placesFree(numbers.capacity, numbers.admittedAnswerers);
-  if (free === 0) return [];
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`admit_waiting:${city}`}))`);
 
-  const next = await db
-    .select({ userId: members.userId })
-    .from(members)
-    .where(
-      and(
-        eq(members.city, city),
-        eq(members.status, "active"),
-        eq(members.canAnswer, true),
-        isNull(members.admittedAt),
-      ),
-    )
-    .orderBy(asc(members.createdAt), asc(members.userId))
-    .limit(free);
+    const numbers = await cityNumbers(tx, city, now);
+    const free = placesFree(numbers.capacity, numbers.admittedAnswerers);
+    if (free === 0) return [];
 
-  for (const row of next) {
-    await db.update(members).set({ admittedAt: now }).where(eq(members.userId, row.userId));
-  }
-  return next.map((row) => row.userId);
+    const next = await tx
+      .select({ userId: members.userId })
+      .from(members)
+      .where(
+        and(
+          eq(members.city, city),
+          eq(members.status, "active"),
+          eq(members.canAnswer, true),
+          isNull(members.admittedAt),
+        ),
+      )
+      .orderBy(asc(members.createdAt), asc(members.userId))
+      .limit(free);
+
+    for (const row of next) {
+      await tx.update(members).set({ admittedAt: now }).where(eq(members.userId, row.userId));
+    }
+    return next.map((row) => row.userId);
+  });
 }
 
 /**

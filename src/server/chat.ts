@@ -6,8 +6,11 @@ import type { IntroductionStatus } from "@/config/options";
 import { MESSAGE_MAX_CHARS } from "@/config/rules";
 import type { Db } from "@/db";
 import { introductions, messages } from "@/db/schema";
+import { isId } from "@/lib/ids";
 import { findContactDetails, tidy } from "@/lib/text-checks";
 
+import { findMember } from "./facts";
+import { isLiveAt, statusAt } from "./lapses";
 import { fail, type Result } from "./result";
 import { profileAccess } from "./visibility";
 
@@ -31,11 +34,14 @@ export type Conversation = {
 };
 
 async function findIntroduction(db: Db, introductionId: string) {
+  // An id from the address bar that is not even shaped like one belongs to nobody.
+  if (!isId(introductionId)) return null;
   const rows = await db
     .select({
       askerId: introductions.askerId,
       answererId: introductions.answererId,
       status: introductions.status,
+      createdAt: introductions.createdAt,
     })
     .from(introductions)
     .where(eq(introductions.id, introductionId))
@@ -63,15 +69,19 @@ export async function listMessages(
   }
   const otherId = introduction.askerId === userId ? introduction.answererId : introduction.askerId;
   const access = await profileAccess(db, userId, otherId, now);
+  const ended = fail("ended", "This introduction has ended, so its conversation is no longer available.");
+
+  // A suspended member sees nobody, and that includes what other people
+  // wrote to them. (The pages already send a suspended member to the account
+  // page; this covers the polling address too.)
+  if ((await findMember(db, userId))?.status === "suspended") return ended;
 
   // She can always read her own history. He can read the conversation only
   // while the introduction is alive and he may still see her: once it ends,
   // her words leave his screen together with her profile.
   if (introduction.answererId === userId) {
-    const live = introduction.status === "offered" || introduction.status === "open";
-    if (!live || access === "none") {
-      return fail("ended", "This introduction has ended, so its conversation is no longer available.");
-    }
+    // An offer whose time ran out is over, whether or not that has been written down.
+    if (!isLiveAt(introduction, now) || access === "none") return ended;
   }
 
   const rows = await db
@@ -87,7 +97,7 @@ export async function listMessages(
 
   return {
     ok: true,
-    status: introduction.status,
+    status: statusAt(introduction, now),
     // The same test `sendMessage` applies, so the box is shown only when a message would be accepted.
     canSend: introduction.status === "open" && access !== "none",
     messages: rows.map((row) => ({

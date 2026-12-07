@@ -12,9 +12,12 @@ import {
   ALLOWANCE_MIN,
   ANSWERS_PER_QUESTION,
   INTRODUCTION_FEE_INR,
+  PUBLIC_COUNT_STEP,
+  PUBLIC_MONEY_STEP_INR,
   REPORT_PERIODS_DAYS,
   WEEK_DAYS,
 } from "@/config/rules";
+import { roughValue } from "@/lib/rough";
 import { askersForWhatIf, startingRatio } from "@/lib/what-if";
 import { getBoard, type Board, type BoardMoney, type PeriodStats, type TypicalAnswerer } from "@/server/board";
 import { boardContext } from "@/server/context";
@@ -31,7 +34,10 @@ import {
   periodIsEmpty,
   plural,
   ratioInWords,
+  roughInWords,
+  roughRupeesInWords,
   rupeesInWords,
+  sentenceStart,
 } from "./figures";
 import { WhatIf } from "./WhatIf";
 
@@ -102,7 +108,7 @@ async function BoardSheets() {
         <div className="mt-5">
           <WhatIf
             cityName={board.cityName}
-            askers={askersForWhatIf(board.numbers.askers)}
+            askers={askersForWhatIf(roughValue(board.numbers.askers))}
             askersAreTheCity={board.numbers.askers > 0}
             cityRatioInWords={ratioInWords(board.answerersPerAsker)}
             startRatio={startingRatio(board.answerersPerAsker)}
@@ -142,15 +148,19 @@ function Ratio({ board }: { board: Board }) {
       </p>
       <ul className="mt-4 space-y-1">
         <li>
-          <Blank>{count(askers)}</Blank> {plural(askers, "asker")}
+          <Blank>{roughInWords(askers, "no")}</Blank> askers
         </li>
         <li>
-          <Blank>{count(admittedAnswerers)}</Blank> {plural(admittedAnswerers, "answerer")} with a place
+          <Blank>{roughInWords(admittedAnswerers, "no")}</Blank> answerers with a place
         </li>
         <li>
-          <Blank>{count(waitingAnswerers)}</Blank> {plural(waitingAnswerers, "answerer")} waiting for a place
+          <Blank>{roughInWords(waitingAnswerers, "no")}</Blank> answerers waiting for a place
         </li>
       </ul>
+      <p className="pencil mt-2 max-w-[36rem]">
+        People are counted to the nearest {PUBLIC_COUNT_STEP}, and the ratio is worked out from those counts, so that
+        nobody can watch this page to see one person join, pause or leave.
+      </p>
     </Sheet>
   );
 }
@@ -177,15 +187,14 @@ function Turns({ numbers }: { numbers: CityNumbers }) {
         <p className="mt-2">Nobody has a place to answer yet, so there is no allowance to share out.</p>
       ) : questionsThisWeek === 0 ? (
         <p className="mt-2">
-          Each of the <Blank>{count(admittedAnswerers)}</Blank> {plural(admittedAnswerers, "answerer")} with a place
-          keeps the smallest allowance, <Blank>{allowance}</Blank> {plural(allowance, "answer")}, for when a question
-          comes.
+          Each answerer with a place (<Blank>{roughInWords(admittedAnswerers)}</Blank> of them) keeps the smallest
+          allowance, <Blank>{allowance}</Blank> {plural(allowance, "answer")}, for when a question comes.
         </p>
       ) : (
         <p className="mt-2">
-          Shared equally among the <Blank>{count(admittedAnswerers)}</Blank> {plural(admittedAnswerers, "answerer")}{" "}
-          with a place, and rounded up, that gives each of them <Blank>{allowance}</Blank>{" "}
-          {plural(allowance, "answer")} this week. It is never fewer than {ALLOWANCE_MIN} or more than {ALLOWANCE_MAX}.
+          Shared equally among the answerers with a place (<Blank>{roughInWords(admittedAnswerers)}</Blank> of them),
+          and rounded up, that gives each of them <Blank>{allowance}</Blank> {plural(allowance, "answer")} this week.
+          It is never fewer than {ALLOWANCE_MIN} or more than {ALLOWANCE_MAX}.
         </p>
       )}
       <p className="pencil mt-2">
@@ -195,15 +204,18 @@ function Turns({ numbers }: { numbers: CityNumbers }) {
   );
 }
 
-/** One row of the table: what it counts, and how to say it for one period. */
+/**
+ * One row of the table: what it counts, and how to say it for one period.
+ * Questions are exact; the counts of what people did are rough (see figures.ts).
+ */
 const ANSWER_ROWS: { label: string; value: (period: PeriodStats) => string }[] = [
   { label: "Questions asked", value: (period) => count(period.questions) },
-  { label: "Answers written", value: (period) => count(period.answers) },
+  { label: "Answers written", value: (period) => roughInWords(period.answers) },
   { label: "Share of answers read", value: (period) => percentInWords(period.shareRead) },
   { label: "Typical wait for a read", value: (period) => hoursInWords(period.medianHoursToRead) },
-  { label: "Introductions", value: (period) => count(period.introductions) },
-  { label: "Introductions said yes to", value: (period) => count(period.saidYes) },
-  { label: "First meetings", value: (period) => count(period.firstMeetings) },
+  { label: "Introductions", value: (period) => roughInWords(period.introductions) },
+  { label: "Introductions said yes to", value: (period) => roughInWords(period.saidYes) },
+  { label: "First meetings", value: (period) => roughInWords(period.firstMeetings) },
   { label: "Answers leading to an introduction", value: (period) => perAnswerInWords(period.introductionsPerAnswer) },
 ];
 
@@ -259,6 +271,12 @@ function Answers({ week, month }: { week: PeriodStats; month: PeriodStats }) {
         The typical wait is the median: half of the answers that were read were read sooner, and half later. A first
         meeting is counted when either of the two says they met.
       </p>
+      <p className="pencil mt-2 max-w-[36rem]">
+        Questions are counted up to now. Everything else is counted up to the end of yesterday, India time, and rounded
+        to the nearest {PUBLIC_COUNT_STEP}, with anything from 1 to {PUBLIC_COUNT_STEP - 1} shown as fewer than{" "}
+        {PUBLIC_COUNT_STEP}. An exact count that anyone can look at again and again would show the moment one person
+        read an answer or said yes.
+      </p>
     </Sheet>
   );
 }
@@ -277,8 +295,8 @@ function TypicalMonth({ typical, days }: { typical: TypicalAnswerer; days: numbe
       ) : (
         <>
           <p className="mt-2">
-            The answerer in the middle of {CITY} wrote {medianCount(typical.answersWritten, "answer")} in the last{" "}
-            {days} days, had {medianCount(typical.answersRead ?? 0, "answer")} read and received{" "}
+            The answerer in the middle of {CITY} wrote {medianCount(typical.answersWritten, "answer")} in the {days}{" "}
+            days to the end of yesterday, had {medianCount(typical.answersRead ?? 0, "answer")} read and received{" "}
             {medianCount(typical.introductions ?? 0, "introduction")}.
           </p>
           {share === null ? null : share <= 0 ? (
@@ -316,20 +334,25 @@ function Money({ money, days }: { money: BoardMoney; days: number }) {
       ) : (
         <>
           <p className="mt-2">
-            <Blank>{count(saidYes)}</Blank> {plural(saidYes, "introduction was", "introductions were")} said yes to.{" "}
-            <Blank>{count(money.introductionsFree)}</Blank> cost nothing (a first introduction, or the yearly waiver),
-            and <Blank>{count(money.introductionsPaid)}</Blank> {plural(money.introductionsPaid, "was", "were")} paid
-            for.
+            <Blank>{sentenceStart(roughInWords(saidYes, "no"))}</Blank> introductions were said yes to.{" "}
+            <Blank>{sentenceStart(roughInWords(money.introductionsFree))}</Blank> cost nothing (a first introduction, or
+            the yearly waiver), and <Blank>{roughInWords(money.introductionsPaid)}</Blank> were paid for.
           </p>
           <p className="mt-2">
-            <Blank>{rupeesInWords(money.paidInr)}</Blank> was taken and <Blank>{rupeesInWords(money.refundedInr)}</Blank>{" "}
-            refunded, so <Blank>{rupeesInWords(money.keptInr)}</Blank> was kept.
+            <Blank>{sentenceStart(roughRupeesInWords(money.paidInr))}</Blank> was taken and{" "}
+            <Blank>{roughRupeesInWords(money.refundedInr)}</Blank> refunded, so{" "}
+            <Blank>{roughRupeesInWords(money.keptInr)}</Blank> was kept.
           </p>
         </>
       )}
       <p className="pencil mt-2 max-w-[36rem]">
         The only charge is {rupeesInWords(INTRODUCTION_FEE_INR)}, when an answerer says yes to an introduction. No
         payment provider is connected: these are entries in a test ledger, and no money moved.
+      </p>
+      <p className="pencil mt-2 max-w-[36rem]">
+        Counted up to the end of yesterday, India time. Introductions are rounded to the nearest {PUBLIC_COUNT_STEP}{" "}
+        and money to the nearest {rupeesInWords(PUBLIC_MONEY_STEP_INR)}, so that no single fee, or its refund, can be
+        picked out.
       </p>
     </Sheet>
   );

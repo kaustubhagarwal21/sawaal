@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
 
+import type { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it, onTestFinished, vi, type Mock } from "vitest";
 
 import { ABOUT_MAX_CHARS, EMPLOYER_MAX_CHARS, ROLE_TITLE_MAX_CHARS } from "@/config/rules";
 import type { Db } from "@/db";
+import * as schema from "@/db/schema";
 import { consents, events, members, users } from "@/db/schema";
 import { addDays } from "@/lib/time";
 
@@ -725,6 +728,30 @@ describe("pausing and resuming", () => {
 
     expect(await resumeMembership(db, member.id, addDays(NOW, 1))).toEqual({ ok: true });
     expect((await memberRow(db, member.id)).status).toBe("active");
+  });
+
+  it("dates the pause, so an introduction she made in that time costs its answerer no lockout", async () => {
+    const db = await testDb();
+    const member = await readyToJoin(db, makeAsker, { status: "active" });
+
+    await pauseMembership(db, member.id, NOW);
+    expect((await memberRow(db, member.id)).lastOutOfViewAt).toEqual(NOW);
+  });
+
+  it("writes the pause only over an active status, so a suspension landing in between is never turned into a pause", async () => {
+    const db = await testDb();
+    const member = await readyToJoin(db, makeAsker, { status: "active" });
+    const sent: string[] = [];
+    const watched = drizzle((db as unknown as { $client: PGlite }).$client, {
+      schema,
+      logger: { logQuery: (query) => sent.push(query) },
+    }) as unknown as Db;
+
+    await pauseMembership(watched, member.id, NOW);
+
+    const writes = sent.filter((query) => /^update "members" set "status"/i.test(query));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain('where ("members"."user_id" = $3 and "members"."status" = $4)');
   });
 
   it.each(["onboarding", "paused", "suspended"] as const)("cannot pause a member who is %s", async (status) => {

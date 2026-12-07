@@ -1,5 +1,6 @@
 import type { CityId } from "@/config/options";
 import { oneIn } from "@/lib/odds";
+import { roughCount, roughRupees } from "@/lib/rough";
 import type { PeriodStats } from "@/server/board";
 
 /**
@@ -79,6 +80,31 @@ export function medianCount(value: number, singular: string, pluralForm = `${sin
 /** "Rs 1,49,000": the form the rest of the app uses for money, with Indian grouping. */
 export function rupeesInWords(amount: number): string {
   return `Rs ${count(amount)}`;
+}
+
+/**
+ * A count of people, or of things people did, as the Board shows it: "about
+ * 25", "fewer than 5", or `none` for nothing at all. Rough on purpose, so
+ * that nobody can watch it move by one (see src/lib/rough.ts).
+ */
+export function roughInWords(value: number, none = "none"): string {
+  const rough = roughCount(value);
+  if (rough.kind === "none") return none;
+  if (rough.kind === "few") return `fewer than ${count(rough.below)}`;
+  return `about ${count(rough.value)}`;
+}
+
+/** Money as the Board shows it: "about Rs 4,500", "under Rs 500", or "nothing". */
+export function roughRupeesInWords(amount: number): string {
+  const rough = roughRupees(amount);
+  if (rough.kind === "none") return "nothing";
+  if (rough.kind === "few") return `under ${rupeesInWords(rough.below)}`;
+  return `about ${rupeesInWords(rough.value)}`;
+}
+
+/** A rough figure that begins a sentence: "About 25", "Fewer than 5", "Nothing". */
+export function sentenceStart(words: string): string {
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 /** A period in which nothing at all began: no questions, no answers, no introductions. */

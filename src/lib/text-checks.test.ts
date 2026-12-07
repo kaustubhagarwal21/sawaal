@@ -18,6 +18,40 @@ describe("contact details", () => {
     expect(findContactDetails("I saved 20000 rupees in 2024 by cooking at home.")).toEqual([]);
     expect(findContactDetails("We were 12 people in a 3 BHK in Marathahalli.")).toEqual([]);
   });
+
+  it.each([
+    ["987 654 3210", "phone"],
+    ["9876 543 210", "phone"],
+    ["98765 - 43210", "phone"],
+    ["98765.43210", "phone"],
+    ["9 8 7 6 5 4 3 2 1 0", "phone"],
+    ["(+91) 98765-43210", "phone"],
+    ["call 9876543210 2 times", "phone"],
+    ["insta rohit_k97", "handle"],
+    ["@rohit.k on telegram", "handle"],
+    ["snapchat id rohit.k", "handle"],
+    ["rohit@icici", "upi"],
+    ["pay rohit@axisbank", "upi"],
+    ["linktr.ee/rohit", "link"],
+    ["rohit at gmail dot com", "email"],
+    ["rohit (at) yahoo (dot) com", "email"],
+  ] as const)("is not fooled by %j", (text, kind) => {
+    expect(findContactDetails(text)).toContain(kind);
+  });
+
+  it.each([
+    "I love Instagram reels. My sister sends me ten a day.",
+    "I moved in 2019, 2020 and 2022, each time for work.",
+    "Rent went from Rs 12,000 to Rs 15,000 in two years.",
+    "The train left at 9.30 and reached at 10.15.",
+    "My grandfather sent a telegram in 1962 to say he had passed.",
+    "Our family group on WhatsApp is busy 24x7.",
+    "I worked at a dot com in 2015 and left after a year.",
+    "We met at the 3rd floor cafe near gate 2.",
+    "Mumbai to Pune is 150 km, about 3 hours by road.",
+  ])("leaves alone %j", (text) => {
+    expect(findContactDetails(text)).toEqual([]);
+  });
 });
 
 describe("questions and answers", () => {

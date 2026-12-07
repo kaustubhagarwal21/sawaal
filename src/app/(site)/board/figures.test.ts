@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { PUBLIC_COUNT_STEP, PUBLIC_MONEY_STEP_INR } from "@/config/rules";
+
 import {
   NOTHING_YET,
   count,
@@ -10,7 +12,10 @@ import {
   periodIsEmpty,
   plural,
   ratioInWords,
+  roughInWords,
+  roughRupeesInWords,
   rupeesInWords,
+  sentenceStart,
 } from "./figures";
 
 describe("a figure that does not exist", () => {
@@ -98,5 +103,27 @@ describe("an empty period", () => {
     expect(periodIsEmpty({ questions: 0, answers: 0, introductions: 0 })).toBe(true);
     expect(periodIsEmpty({ questions: 1, answers: 0, introductions: 0 })).toBe(false);
     expect(periodIsEmpty({ questions: 0, answers: 3, introductions: 0 })).toBe(false);
+  });
+});
+
+describe("rough figures", () => {
+  it("say a count as none, fewer than a step, or about the nearest step", () => {
+    expect(roughInWords(0)).toBe("none");
+    expect(roughInWords(0, "no")).toBe("no");
+    expect(roughInWords(3)).toBe(`fewer than ${PUBLIC_COUNT_STEP}`);
+    expect(roughInWords(243)).toBe("about 245");
+    expect(roughInWords(1_20_003)).toBe("about 1,20,005");
+  });
+
+  it("say money as nothing, under a step, or about the nearest step, so one fee does not show", () => {
+    expect(roughRupeesInWords(0)).toBe("nothing");
+    expect(roughRupeesInWords(149)).toBe(`under ${rupeesInWords(PUBLIC_MONEY_STEP_INR)}`);
+    expect(roughRupeesInWords(4470)).toBe("about Rs 4,500");
+    expect(roughRupeesInWords(4470 + 149)).toBe("about Rs 4,500");
+  });
+
+  it("can begin a sentence", () => {
+    expect(sentenceStart(roughInWords(243))).toBe("About 245");
+    expect(sentenceStart(roughRupeesInWords(0))).toBe("Nothing");
   });
 });

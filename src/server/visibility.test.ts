@@ -271,3 +271,29 @@ describe("the Seen-by list", () => {
     expect(await whoCanSeeMe(db, rohit.id, NOW)).toEqual([]);
   });
 });
+
+describe("an undecided answer whose days are up", () => {
+  it("stops opening his profile to her at that moment, whether or not the job has written it back", async () => {
+    const { db, ananya, rohit, answer } = await askedAndAnswered();
+    const daysUp = addDays(NOW, UNREAD_RETURN_DAYS);
+    expect((await db.select().from(answers).where(eq(answers.id, answer.id)))[0].slotReturnedAt).toBeNull();
+
+    expect(await profileAccess(db, ananya.id, rohit.id, addDays(daysUp, -1))).toBe("full");
+    expect(await profileAccess(db, ananya.id, rohit.id, daysUp)).toBe("none");
+    // His Seen-by line ends on the day it promised, and not later.
+    const [line] = await whoCanSeeMe(db, rohit.id, addDays(daysUp, -1));
+    expect(line.until?.getTime()).toBe(daysUp.getTime());
+    expect(await whoCanSeeMe(db, rohit.id, daysUp)).toEqual([]);
+  });
+});
+
+describe("an id that is not shaped like one", () => {
+  it("opens nothing, and is turned away before it reaches the database", async () => {
+    const { db, ananya, rohit } = await askedAndAnswered();
+
+    for (const id of ["", "not-an-id", `${rohit.id}x`, "1 or 1=1"]) {
+      expect(await profileAccess(db, ananya.id, id, NOW)).toBe("none");
+      expect(await profileAccess(db, id, rohit.id, NOW)).toBe("none");
+    }
+  });
+});

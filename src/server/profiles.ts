@@ -2,7 +2,7 @@ import "server-only";
 
 import { eq } from "drizzle-orm";
 
-import { INTENT_LABELS, cityName, type Verification } from "@/config/options";
+import { INTENT_LABELS, VERIFICATION_LABELS, cityName } from "@/config/options";
 import type { Db } from "@/db";
 import { memberPhotos, members, users } from "@/db/schema";
 import { ageFrom } from "@/lib/age";
@@ -58,19 +58,24 @@ export type ProfileView =
   | { access: "intro"; profile: IntroProfile }
   | { access: "full" | "self"; profile: FullProfile };
 
-/**
- * The product claims only that identity and degree were checked, and both
- * checks are stand-ins in this prototype, so the wording says so.
- */
-const VERIFICATION_LABELS: Record<Verification, string> = {
-  elitmus: "Identity and degree checked against an eLitmus record (simulated)",
-  invited: "Identity checked by invitation (simulated)",
-  none: "Not yet checked",
-};
-
 /** People are introduced by first name only, whatever name the account holds. */
 export function firstNameOf(displayName: string): string {
   return displayName.trim().split(/\s+/)[0] ?? "";
+}
+
+/**
+ * Verified before reading: someone opens up to a reader on the strength of
+ * who that reader is, so only a member whose identity was checked may read a
+ * profile or see a photo. Joining already needs the check; this keeps the
+ * rule even for an account whose check is somehow missing.
+ */
+async function isVerifiedReader(db: Db, viewerId: string): Promise<boolean> {
+  const rows = await db
+    .select({ verification: members.verification, verifiedAt: members.verifiedAt })
+    .from(members)
+    .where(eq(members.userId, viewerId))
+    .limit(1);
+  return rows.length > 0 && rows[0].verification !== "none" && rows[0].verifiedAt !== null;
 }
 
 /**
@@ -87,6 +92,7 @@ export async function getProfileFor(
 ): Promise<ProfileView | null> {
   const access = await profileAccess(db, viewerId, subjectId, now);
   if (access === "none") return null;
+  if (access !== "self" && !(await isVerifiedReader(db, viewerId))) return null;
 
   // Columns are named one by one so that the employer, the email address and
   // the member code are never even read on the way to a profile page.
@@ -168,7 +174,9 @@ export type Photo = { contentType: string; data: string };
  * first stage of the reveal is enough to see one.
  */
 export async function getPhotoFor(db: Db, viewerId: string, subjectId: string, now: Date): Promise<Photo | null> {
-  if ((await profileAccess(db, viewerId, subjectId, now)) === "none") return null;
+  const access = await profileAccess(db, viewerId, subjectId, now);
+  if (access === "none") return null;
+  if (access !== "self" && !(await isVerifiedReader(db, viewerId))) return null;
 
   const rows = await db
     .select({ contentType: memberPhotos.contentType, data: memberPhotos.data })

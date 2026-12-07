@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 
 import { ANSWER_TAGS, type AnswerTag } from "@/config/options";
 import { TAG_LOOKBACK_DAYS, TAG_SUPPRESSION_MIN } from "@/config/rules";
@@ -111,28 +111,61 @@ async function myPeriod(db: Db, answererId: string, days: number, now: Date): Pr
   };
 }
 
+/** One of his answers that a reader tagged, with who read it, which is used only to count readers. */
+export type TaggedAnswer = { answerId: string; askerId: string; createdAt: Date; tags: readonly AnswerTag[] };
+
 /**
- * How readers described his answers, in total.
+ * His tagged answers, oldest first, cut into blocks that each hold the tags
+ * of at least `TAG_SUPPRESSION_MIN` different readers. The last block, still
+ * filling, is left out.
  *
- * Withheld until enough different askers have used tags. With fewer, a man
- * who had been read by one or two people could work out who said what.
+ * Only whole blocks are ever shown. A new tagged answer joins the unfinished
+ * block, so it shows only together with answers read by enough other people,
+ * even when its reader was already among those shown; and the totals move a
+ * whole block at a time. Looking before and after a "read" notice therefore
+ * never shows what that one reader said.
+ */
+export function wholeTagBlocks(tagged: readonly TaggedAnswer[]): TaggedAnswer[][] {
+  const oldestFirst = [...tagged].sort(
+    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.answerId.localeCompare(b.answerId),
+  );
+  const blocks: TaggedAnswer[][] = [];
+  let filling: TaggedAnswer[] = [];
+  let readers = new Set<string>();
+  for (const answer of oldestFirst) {
+    filling.push(answer);
+    readers.add(answer.askerId);
+    if (readers.size >= TAG_SUPPRESSION_MIN) {
+      blocks.push(filling);
+      filling = [];
+      readers = new Set();
+    }
+  }
+  return blocks;
+}
+
+/**
+ * How readers described his answers, in total, from the whole blocks whose
+ * answers all fall in the last `TAG_LOOKBACK_DAYS` (an old block drops out
+ * whole, for the same reason). Null until there is such a block: with fewer
+ * readers, a man read by one or two people could work out who said what.
  */
 async function tagCounts(db: Db, answererId: string, now: Date): Promise<TagCount[] | null> {
   const since = addDays(now, -TAG_LOOKBACK_DAYS);
 
-  const recent = await db
-    .select({ tags: answers.tags, askerId: questions.askerId })
+  const written = await db
+    .select({ answerId: answers.id, askerId: questions.askerId, createdAt: answers.createdAt, tags: answers.tags })
     .from(answers)
     .innerJoin(questions, eq(answers.questionId, questions.id))
-    .where(and(eq(answers.answererId, answererId), inPeriod(answers.createdAt, since, now)));
+    .where(and(eq(answers.answererId, answererId), lte(answers.createdAt, now)));
 
-  const tagged = recent.filter((answer) => answer.tags.length > 0);
-  const readers = new Set(tagged.map((answer) => answer.askerId));
-  if (readers.size < TAG_SUPPRESSION_MIN) return null;
+  const blocks = wholeTagBlocks(written.filter((answer) => answer.tags.length > 0));
+  const shown = blocks.filter((block) => block.every((answer) => answer.createdAt > since)).flat();
+  if (shown.length === 0) return null;
 
   const counts: TagCount[] = ANSWER_TAGS.map((tag) => ({
     tag,
-    count: tagged.filter((answer) => answer.tags.includes(tag)).length,
+    count: shown.filter((answer) => answer.tags.includes(tag)).length,
   }));
   // Most used first. Sorting keeps the list's own order for ties, so the result is the same every time.
   return counts.filter((entry) => entry.count > 0).sort((a, b) => b.count - a.count);

@@ -307,3 +307,51 @@ describe("what a Readout must never say", () => {
     expect(await getReadout(db, rohit.id, NOW)).toEqual(before);
   });
 });
+
+describe("tags arrive a whole block of readers at a time", () => {
+  it("holds back a new reader's tags, and a shown reader's tags on a new answer, until enough others have tagged too", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const first: string[] = [];
+    for (let index = 0; index < TAG_SUPPRESSION_MIN; index += 1) {
+      first.push(await taggedBy(db, rohit.id, ["specific"], daysAgo(30 - index)));
+    }
+    const shown = (await getReadout(db, rohit.id, NOW))?.tags;
+    expect(shown).toEqual([{ tag: "specific", count: TAG_SUPPRESSION_MIN }]);
+
+    // A new reader, and one of the first readers again on a new answer: after each "read" notice, nothing moves.
+    await taggedBy(db, rohit.id, ["generic"], daysAgo(10));
+    expect((await getReadout(db, rohit.id, NOW))?.tags).toEqual(shown);
+    await taggedBy(db, rohit.id, ["too_long"], daysAgo(9), first[0]);
+    expect((await getReadout(db, rohit.id, NOW))?.tags).toEqual(shown);
+
+    // When the unfinished block has readers enough (those two and three more), it shows whole.
+    for (let index = 0; index < TAG_SUPPRESSION_MIN - 2; index += 1) {
+      await taggedBy(db, rohit.id, ["funny"], daysAgo(5 - index));
+    }
+    expect((await getReadout(db, rohit.id, NOW))?.tags).toEqual([
+      { tag: "specific", count: TAG_SUPPRESSION_MIN },
+      { tag: "funny", count: TAG_SUPPRESSION_MIN - 2 },
+      { tag: "generic", count: 1 },
+      { tag: "too_long", count: 1 },
+    ]);
+  });
+
+  it("drops a block whole once its oldest answer is past the lookback, never one reader at a time", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    for (let index = 0; index < TAG_SUPPRESSION_MIN; index += 1) {
+      await taggedBy(db, rohit.id, ["specific"], daysAgo(TAG_LOOKBACK_DAYS - 2 - index));
+    }
+    for (let index = 0; index < TAG_SUPPRESSION_MIN; index += 1) {
+      await taggedBy(db, rohit.id, ["funny"], daysAgo(20 - index));
+    }
+    expect((await getReadout(db, rohit.id, NOW))?.tags).toEqual([
+      { tag: "specific", count: TAG_SUPPRESSION_MIN },
+      { tag: "funny", count: TAG_SUPPRESSION_MIN },
+    ]);
+
+    // Three days on, the oldest answer of the first block is past the lookback: the whole block goes.
+    expect((await getReadout(db, rohit.id, addDays(NOW, 3)))?.tags).toEqual([{ tag: "funny", count: TAG_SUPPRESSION_MIN }]);
+  });
+});

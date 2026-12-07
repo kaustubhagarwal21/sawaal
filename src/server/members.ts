@@ -26,6 +26,7 @@ import { ageFrom, isCertainlyAdult } from "@/lib/age";
 import { poolSide, rolesFor, type Person, type PoolSide, type Roles } from "@/lib/roles";
 import { findContactDetails, tidy } from "@/lib/text-checks";
 
+import { PRIVACY_CHOICES_SET, PROFILE_UPDATED, choicesReplacedBy, filterFactsReplacedBy } from "./apart";
 import { hasConsent, missingRequiredConsents, recordConsent } from "./consents";
 import { findMember } from "./facts";
 import { recordEvent } from "./notices";
@@ -247,8 +248,10 @@ export async function updateProfile(
     })
     .where(eq(members.userId, userId));
   // Dated, so that a report about what a profile said can be matched to when
-  // it was written. The text itself is not copied into the event.
-  await recordEvent(db, { type: "profile_updated", userId, now });
+  // it was written. The text itself is not copied into the event; the
+  // languages and intent it replaced are, because an asker's filters go on
+  // being applied to those for every question already open (see apart.ts).
+  await recordEvent(db, { type: PROFILE_UPDATED, userId, meta: { before: filterFactsReplacedBy(member) }, now });
   return { ok: true };
 }
 
@@ -295,25 +298,35 @@ export async function setPrivacyChoices(
     );
   }
 
-  await db
-    .update(members)
-    .set({
-      hideFromCollege: choices.hideFromCollege,
-      hideFromEmployer: choices.hideFromEmployer,
-      hideFromHomeState: choices.hideFromHomeState,
-      employer,
-    })
-    .where(eq(members.userId, userId));
-  // Dated, so that "I had that ticked" can be checked. Only the three ticks are noted, never the employer.
-  await recordEvent(db, {
-    type: "privacy_choices_set",
-    userId,
-    meta: {
-      hideFromCollege: choices.hideFromCollege,
-      hideFromEmployer: choices.hideFromEmployer,
-      hideFromHomeState: choices.hideFromHomeState,
-    },
-    now,
+  // The change and its record are written together. The record is dated, so
+  // that "I had that ticked" can be checked, and keeps the choices it
+  // replaces: every question already open goes on being judged with those
+  // (see src/server/apart.ts). The row is held while they are read, so two
+  // saves at once cannot both claim to replace the same choices. The employer
+  // is never copied into the record; the one replaced is kept only as a keyed
+  // hash of its comparison key.
+  await db.transaction(async (tx) => {
+    const [held] = await tx.select().from(members).where(eq(members.userId, userId)).for("update");
+    await tx
+      .update(members)
+      .set({
+        hideFromCollege: choices.hideFromCollege,
+        hideFromEmployer: choices.hideFromEmployer,
+        hideFromHomeState: choices.hideFromHomeState,
+        employer,
+      })
+      .where(eq(members.userId, userId));
+    await recordEvent(tx, {
+      type: PRIVACY_CHOICES_SET,
+      userId,
+      meta: {
+        hideFromCollege: choices.hideFromCollege,
+        hideFromEmployer: choices.hideFromEmployer,
+        hideFromHomeState: choices.hideFromHomeState,
+        before: choicesReplacedBy(held ?? member),
+      },
+      now,
+    });
   });
   return { ok: true, collegeKnown: member.college !== null };
 }
@@ -416,10 +429,14 @@ export async function completeJoining(
   }
 
   const roles = rolesInCity(member, await sideCounts(db, member.city), false);
-  await db
+  // The status is checked again in the update itself: a second submit, or a
+  // suspension, landing since the read above must not be written over.
+  const joined = await db
     .update(members)
     .set({ status: "active", canAsk: roles.canAsk, canAnswer: roles.canAnswer })
-    .where(eq(members.userId, userId));
+    .where(and(eq(members.userId, userId), eq(members.status, "onboarding")))
+    .returning({ userId: members.userId });
+  if (joined.length === 0) return fail("already_joined", "You have already finished joining.");
 
   // Places are given in the order people joined, so this may admit others
   // who were waiting before this member, and may leave this member waiting.
@@ -474,9 +491,19 @@ export async function pauseMembership(
 ): Promise<Result<object, "no_membership" | "not_active">> {
   const member = await findMember(db, userId);
   if (!member) return fail("no_membership", NO_MEMBERSHIP);
-  if (member.status !== "active") return fail("not_active", "Only a live profile can be paused.");
+  const notActive = fail("not_active", "Only a live profile can be paused.");
+  if (member.status !== "active") return notActive;
 
-  await db.update(members).set({ status: "paused" }).where(eq(members.userId, userId));
+  // Dated, because an introduction she made cannot be answered while she is
+  // paused, and a lapse in that time costs him nothing (see lapses.ts). The
+  // status is checked again in the update, so a suspension landing since the
+  // read above is never turned into a pause the member could lift.
+  const paused = await db
+    .update(members)
+    .set({ status: "paused", lastOutOfViewAt: now })
+    .where(and(eq(members.userId, userId), eq(members.status, "active")))
+    .returning({ userId: members.userId });
+  if (paused.length === 0) return notActive;
   await recordEvent(db, { type: "paused", userId, now });
   return { ok: true };
 }
@@ -499,7 +526,13 @@ export async function resumeMembership(
     return fail("consent_needed", "Your profile depends on a consent you have withdrawn. Please give it again to resume.");
   }
 
-  await db.update(members).set({ status: "active" }).where(eq(members.userId, userId));
+  // Only a pause is lifted here: a suspension written since the read above stays.
+  const resumed = await db
+    .update(members)
+    .set({ status: "active" })
+    .where(and(eq(members.userId, userId), eq(members.status, "paused")))
+    .returning({ userId: members.userId });
+  if (resumed.length === 0) return fail("not_paused", "Your profile is not paused.");
   await recordEvent(db, { type: "resumed", userId, now });
   return { ok: true };
 }

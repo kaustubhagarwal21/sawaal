@@ -1,20 +1,25 @@
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 
+import type { FeeBasis, IntroductionStatus } from "@/config/options";
+import { REFUND_IF_SILENT_DAYS, REFUND_IF_WITHDRAWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
-import { orders } from "@/db/schema";
+import { messages, orders } from "@/db/schema";
+import { hoursBetween } from "@/lib/time";
 
 import { notify } from "./notices";
 
 /**
  * Gives back whatever was paid for one introduction.
  *
- * Money is returned in three situations, all of which the member is told
- * about before paying: she never replies after his yes, she withdraws soon
- * after it, or a report about the introduction is upheld. In a live service
- * the refund would go back to the original payment method through the
- * payment provider; here the order is simply marked refunded.
+ * Money is returned in the situations the terms list, all of which the member
+ * is told about before paying: she never replies after his yes, she ends the
+ * introduction without having written since his yes or soon after it, she
+ * deletes her account or is removed by the service while they are talking,
+ * or his report about her is upheld. In a live service the refund would go
+ * back to the original payment method through the payment provider; here the
+ * order is marked refunded.
  *
  * Returns the number of rupees refunded (0 if nothing had been paid).
  */
@@ -44,4 +49,80 @@ export async function refundIntroductionFee(
     }
   }
   return total;
+}
+
+/**
+ * The reasons a member is given for a refund. They say why the money came
+ * back and never how the introduction ended: the same words follow a
+ * withdrawal, a close and a block, so a refund can never tell him that he
+ * was blocked.
+ */
+export const REFUND_REASONS = {
+  /** She ended it, by any means, without writing a word after his yes. */
+  endedWithoutReply: "The introduction ended without a reply after your yes.",
+  /** She ended it soon after his yes, whatever was said. */
+  endedSoon: `The introduction ended within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
+  /** The conversation is open, but nothing has come from her for the set number of days. */
+  silentForDays: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
+  /**
+   * She deleted her account, or the service removed her. Both take away the
+   * conversation he paid for, and neither is his doing; which of the two it
+   * was is her business, so the words are the same.
+   */
+  endedEarly: "The introduction ended early, through no choice of yours.",
+  /** A report he made about the other person in it was upheld. The refund rule is public, so this says no more than the refund does. */
+  reportUpheld: "Your report about this introduction was upheld after review.",
+} as const;
+
+/** Has the asker written anything since his yes? Her opening line came before it and is not a reply. */
+export async function askerWroteSince(
+  db: Db,
+  introduction: { id: string; askerId: string },
+  since: Date,
+): Promise<boolean> {
+  const written = await db
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.introductionId, introduction.id),
+        eq(messages.senderId, introduction.askerId),
+        gt(messages.createdAt, since),
+      ),
+    )
+    .limit(1);
+  return written.length > 0;
+}
+
+/**
+ * Whether the fee he paid goes back now that the asker is ending an open
+ * introduction (by withdrawing, closing or blocking), and the reason he is
+ * given. Null when it stays paid, or when nothing was paid.
+ *
+ * He paid to be answered. If she has written nothing since his yes, he got
+ * nothing for his money, however long ago he said yes, so it goes back. If she
+ * did write but ends it within `REFUND_IF_WITHDRAWN_HOURS` of his yes, it goes
+ * back too: one line and a goodbye is not the conversation he paid for. Which
+ * button she pressed never decides it.
+ *
+ * Pass the introduction as read under a lock, inside the transaction that
+ * ends it, so that a yes or a message landing at the same moment is seen.
+ */
+export async function refundWhenAskerEnds(
+  db: Db,
+  introduction: {
+    id: string;
+    askerId: string;
+    status: IntroductionStatus;
+    feeBasis: FeeBasis | null;
+    respondedAt: Date | null;
+  },
+  now: Date,
+): Promise<string | null> {
+  if (introduction.status !== "open" || introduction.feeBasis !== "paid" || introduction.respondedAt === null) {
+    return null;
+  }
+  if (!(await askerWroteSince(db, introduction, introduction.respondedAt))) return REFUND_REASONS.endedWithoutReply;
+  if (hoursBetween(introduction.respondedAt, now) <= REFUND_IF_WITHDRAWN_HOURS) return REFUND_REASONS.endedSoon;
+  return null;
 }

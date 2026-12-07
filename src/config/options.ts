@@ -26,6 +26,17 @@ export type MemberStatus = (typeof MEMBER_STATUSES)[number];
 export const VERIFICATIONS = ["elitmus", "invited", "none"] as const;
 export type Verification = (typeof VERIFICATIONS)[number];
 
+/**
+ * What the check on a profile is called wherever it is shown. The product
+ * claims only that identity and degree were checked, and both checks are
+ * stand-ins in this prototype, so the words say so.
+ */
+export const VERIFICATION_LABELS: Record<Verification, string> = {
+  elitmus: "Identity and degree checked against an eLitmus record (simulated)",
+  invited: "Identity checked by invitation (simulated)",
+  none: "Not yet checked",
+};
+
 /** What the asker decides about an answer. The writer only ever learns that it was read. */
 export const DECISIONS = ["introduce", "keep", "pass"] as const;
 export type Decision = (typeof DECISIONS)[number];

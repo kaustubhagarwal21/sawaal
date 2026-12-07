@@ -24,13 +24,59 @@ export async function notify(
 }
 
 /**
- * Records that something happened, for the funnel on the founder's page.
- * Events are never shown to other members.
+ * Keys an event's details may never use. The member who acted is the event's
+ * own `userId`, which is cleared if they delete their account; the details
+ * stay for good, so they must never name, address or point at a person.
+ */
+type PersonalKey =
+  | "userId"
+  | "memberId"
+  | "askerId"
+  | "answererId"
+  | "subjectId"
+  | "reporterId"
+  | "viewerId"
+  | "blockerId"
+  | "blockedId"
+  | "name"
+  | "displayName"
+  | "firstName"
+  | "email";
+
+/** What an event may carry: ids of things (a question, an answer), counts, flags and choices. Never a person. */
+export type EventMeta = Record<string, unknown> & { [key in PersonalKey]?: never };
+
+/** A key that names a person, or holds a person's name or email, in any spelling of the shapes above. */
+const PERSONAL_KEY = /(^|[a-z])(name|email)$|^(user|member|asker|answerer|subject|reporter|viewer|blocker|blocked|person|owner)id$/i;
+
+/** Anything shaped like an email address. */
+const EMAIL_SHAPED = /[^\s@]+@[^\s@]+/;
+
+/**
+ * Refuses details that would hold a name, an email or a person's id. The type
+ * above catches the usual keys while the code is written; this catches the
+ * rest when it runs. Either way it is a bug in the caller, so it throws.
+ */
+function assertNothingPersonal(type: string, meta: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(meta)) {
+    if (PERSONAL_KEY.test(key)) throw new Error(`Event "${type}" must not carry "${key}": events hold no names, emails or people's ids.`);
+    const texts = Array.isArray(value) ? value : [value];
+    if (texts.some((text) => typeof text === "string" && EMAIL_SHAPED.test(text))) {
+      throw new Error(`Event "${type}" must not carry an email address in "${key}".`);
+    }
+  }
+}
+
+/**
+ * Records that something happened, for counting how the product is used.
+ * Events are never shown to other members, and their details hold no name,
+ * email or person's id (see `EventMeta`).
  */
 export async function recordEvent(
   db: Db,
-  event: { type: string; userId?: string | null; meta?: Record<string, unknown>; now: Date },
+  event: { type: string; userId?: string | null; meta?: EventMeta; now: Date },
 ): Promise<void> {
+  if (event.meta) assertNothingPersonal(event.type, event.meta);
   await db.insert(events).values({
     type: event.type,
     userId: event.userId ?? null,

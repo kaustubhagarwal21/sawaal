@@ -18,21 +18,40 @@ function next(): number {
   return counter;
 }
 
+type AccountInput = { name?: string; email?: string; role?: "member" | "founder"; isDemo?: boolean };
+
+async function insertAccount(db: Db, n: number, input: AccountInput, fallback: { name: string; email: string }) {
+  const [user] = await db
+    .insert(users)
+    .values({
+      email: input.email ?? fallback.email,
+      // Tests never sign in, so a real hash would only slow them down.
+      passwordHash: "not-a-real-hash",
+      displayName: input.name ?? fallback.name,
+      role: input.role ?? "member",
+      isDemo: input.isDemo ?? false,
+      createdAt: NOW,
+    })
+    .returning();
+  return user;
+}
+
+/**
+ * An account that can sign in and has not started joining: there is no
+ * profile yet. Pass `role: "founder"` for the founder's account.
+ */
+export async function makeAccount(db: Db, input: AccountInput = {}) {
+  const n = next();
+  const user = await insertAccount(db, n, input, { name: `Account ${n}`, email: `account${n}@example.com` });
+  return { id: user.id, name: user.displayName, email: user.email, role: user.role, isDemo: user.isDemo };
+}
+
 type MemberInput = Partial<typeof members.$inferInsert> & { name?: string; email?: string };
 
 async function makeMember(db: Db, defaults: Partial<typeof members.$inferInsert>, input: MemberInput) {
   const n = next();
   const { name, email, ...memberFields } = input;
-  const [user] = await db
-    .insert(users)
-    .values({
-      email: email ?? `member${n}@example.com`,
-      // Tests never sign in, so a real hash would only slow them down.
-      passwordHash: "not-a-real-hash",
-      displayName: name ?? `Member ${n}`,
-      createdAt: NOW,
-    })
-    .returning();
+  const user = await insertAccount(db, n, { name, email }, { name: `Member ${n}`, email: `member${n}@example.com` });
 
   const [member] = await db
     .insert(members)

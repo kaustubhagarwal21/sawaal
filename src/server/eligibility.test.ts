@@ -289,12 +289,13 @@ describe("why he cannot answer", () => {
 
   it("not_eligible: a block, an avoid list or the small-world rule stands between them", async () => {
     const { db, ananya, rohit } = await oneOfEach();
+    const avoided = await makeAnswerer(db);
+    // An address counts for the questions posted after it was added (see apart.test.ts).
+    await addToAvoidList(db, ananya.id, [avoided.email], addDays(NOW, -2));
     const question = await makeQuestion(db, ananya.id, AFTER_THE_DRAW);
 
     const blocked = await makeAnswerer(db);
     await db.insert(blocks).values({ blockerId: ananya.id, blockedId: blocked.id, at: NOW });
-    const avoided = await makeAnswerer(db);
-    await addToAvoidList(db, ananya.id, [avoided.email], NOW);
     const colleague = await makeAnswerer(db, { employer: "Infosys Ltd", hideFromEmployer: true });
     await db.update(members).set({ employer: "Infosys" }).where(eq(members.userId, ananya.id));
 
@@ -469,8 +470,8 @@ describe("the questions he may answer", () => {
     const wrongAge = await makeQuestion(db, askers[5].id, { ...AFTER_THE_DRAW, minAge: 30, maxAge: 35 });
     const blockedHim = await makeQuestion(db, askers[6].id, AFTER_THE_DRAW);
     await db.insert(blocks).values({ blockerId: askers[6].id, blockedId: rohit.id, at: NOW });
+    await addToAvoidList(db, askers[7].id, [rohit.email], addDays(NOW, -2));
     const avoidsHim = await makeQuestion(db, askers[7].id, AFTER_THE_DRAW);
-    await addToAvoidList(db, askers[7].id, [rohit.email], NOW);
     const otherCity = await makeAsker(db, { city: "pune" });
     const elsewhere = await makeQuestion(db, otherCity.id, { ...AFTER_THE_DRAW, city: "pune" });
 

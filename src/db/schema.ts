@@ -141,6 +141,21 @@ export const members = pgTable(
     lockedOutUntil: moment("locked_out_until"),
     /** Set automatically by certain reports until a person has reviewed them. */
     hiddenPendingReview: boolean("hidden_pending_review").notNull().default(false),
+    /**
+     * The last time this member stopped being shown to anyone: paused, hidden
+     * while a report is reviewed, or suspended. An introduction she made that
+     * he could not answer for part of its time costs him no lockout.
+     */
+    lastOutOfViewAt: moment("last_out_of_view_at"),
+
+    /**
+     * When his free first introduction and his latest yearly waiver were used.
+     * His introductions normally show both. These are written only when those
+     * introductions are gone: the other person deleted their account, taking
+     * the introduction with it, or he joined again after deleting his own.
+     */
+    firstFreeUsedAt: moment("first_free_used_at"),
+    waiverUsedAt: moment("waiver_used_at"),
 
     /** "Never show me to, or show me, people from my..." */
     hideFromCollege: boolean("hide_from_college").notNull().default(false),
@@ -428,6 +443,52 @@ export const reports = pgTable(
     resolvedAt: moment("resolved_at"),
   },
   (table) => [index("reports_status_idx").on(table.status, table.createdAt)],
+);
+
+/**
+ * What outlives a deleted account that was verified with an eLitmus record,
+ * keyed by that record's candidate id. If the same person joins again with
+ * the same record, the new account takes it over: deleting an account must
+ * not lift a suspension, undo a block, or give back a free first introduction,
+ * a used waiver or a lockout.
+ *
+ * It holds no name, no email and nothing from the profile. The privacy page
+ * says that it is kept, and why.
+ */
+export const tombstones = pgTable("tombstones", {
+  candidateId: text("candidate_id").primaryKey(),
+  /** The reference that reports about the deleted account carry, so they can follow the person to a new account. */
+  subjectRef: text("subject_ref").notNull(),
+  /** Set when the account was suspended, before or after it was deleted. Joining again is then refused. */
+  suspendedAt: moment("suspended_at"),
+  firstFreeUsedAt: moment("first_free_used_at"),
+  waiverUsedAt: moment("waiver_used_at"),
+  lockedOutUntil: moment("locked_out_until"),
+  deletedAt: moment("deleted_at").notNull(),
+});
+
+/**
+ * The blocks a deleted account had, in either direction, kept beside its
+ * tombstone. The other person is held by their account while they have one,
+ * and by their own candidate id when it is known, so that a block between two
+ * people who both leave and both come back is not lost.
+ */
+export const tombstoneBlocks = pgTable(
+  "tombstone_blocks",
+  {
+    id: serial("id").primaryKey(),
+    /** The deleted member's candidate id. */
+    candidateId: text("candidate_id").notNull(),
+    otherUserId: uuid("other_user_id").references(() => users.id, { onDelete: "set null" }),
+    otherCandidateId: text("other_candidate_id"),
+    /** True when the deleted member made the block; false when the other person did. */
+    madeByDeleted: boolean("made_by_deleted").notNull(),
+    at: moment("at").notNull(),
+  },
+  (table) => [
+    index("tombstone_blocks_candidate_idx").on(table.candidateId),
+    index("tombstone_blocks_other_candidate_idx").on(table.otherCandidateId),
+  ],
 );
 
 // ======================================================================

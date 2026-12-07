@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import { MESSAGE_MAX_CHARS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
-import { blocks, messages } from "@/db/schema";
+import { blocks, members, messages } from "@/db/schema";
 import { addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
@@ -114,6 +115,15 @@ describe("reading a conversation", () => {
 
     expect(await listMessages(db, rohit.id, introductionId, {}, NOW)).toMatchObject({ ok: false, error: "ended" });
     expect(await listMessages(db, ananya.id, introductionId, {}, NOW)).toMatchObject({ ok: true, canSend: false });
+  });
+});
+
+describe("reading a conversation when suspended", () => {
+  it("is refused to a member who has been suspended, on every address, her own history included", async () => {
+    const { db, ananya, introductionId } = await talking();
+    await db.update(members).set({ status: "suspended" }).where(eq(members.userId, ananya.id));
+
+    expect(await listMessages(db, ananya.id, introductionId, {}, NOW)).toMatchObject({ ok: false, error: "ended" });
   });
 });
 

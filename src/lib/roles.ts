@@ -1,5 +1,5 @@
 import type { Gender, Seeking } from "@/config/options";
-import { ROLE_RATIO_THRESHOLD } from "@/config/rules";
+import { ROLE_RATIO_THRESHOLD, SMALLEST_POOL_WITH_SIDES } from "@/config/rules";
 
 /** The two facts about a person that decide who they can be introduced to. */
 export type Person = { gender: Gender; seeking: Seeking };
@@ -32,9 +32,6 @@ export function poolSide(person: Person): PoolSide | null {
 export type Roles = { canAsk: boolean; canAnswer: boolean };
 
 const BOTH: Roles = { canAsk: true, canAnswer: true };
-
-/** A pool smaller than this is too small to call one side scarce. */
-const SMALLEST_POOL_WITH_SIDES = 10;
 
 /**
  * Who asks and who answers.

@@ -1,8 +1,16 @@
 import { APP_NAME } from "@/config/brand";
-import { AGE_BAND_YEARS, KEEP_DAYS, MIN_AGE, TAG_SUPPRESSION_MIN, TAKEDOWN_HOURS } from "@/config/rules";
+import {
+  AGE_BAND_YEARS,
+  INCIDENT_REPORT_HOURS,
+  KEEP_DAYS,
+  LOG_RETENTION_DAYS,
+  MIN_AGE,
+  TAG_SUPPRESSION_MIN,
+  TAKEDOWN_HOURS,
+} from "@/config/rules";
 import { describeAsker } from "@/lib/stub";
 
-import { DOCS_UPDATED, OPERATOR, STATUTORY, type Doc } from "./types";
+import { DOCS_UPDATED, OPERATOR, type Doc } from "./types";
 
 /**
  * The stub exactly as the product would print it, so this page can never
@@ -60,7 +68,7 @@ export const PRIVACY_DOC: Doc = {
         "Every consent you give or withdraw, with its date and the wording you were shown: so there is proof of what you agreed to.",
         "The people you blocked, the reports you made, and your avoid list (as hashes only, see below).",
         "A record of each payment: the amount, the date, whether it was refunded and why. Payments are simulated here, so no card or UPI details are ever asked for.",
-        "A plain log of things that happened (for example, an answer was written): used to count the city's numbers on the Board. It is never shown to other members.",
+        "A plain log of things that happened (for example, an answer was written), so that the people running the service can see how it is used. It holds no names, email addresses or other people's ids, and it is never shown to other members.",
         "One cookie that keeps you signed in. The database holds only a hash of it.",
       ],
     },
@@ -76,13 +84,13 @@ export const PRIVACY_DOC: Doc = {
       heading: "Who can see what",
       paragraphs: [
         "Nobody is listed. There is no search, no feed and no directory of people. Your profile can be seen by another member only through something you did on purpose.",
-        `If you answer a question, the person who asked can read your profile: while they have not yet decided about your answer, for up to ${KEEP_DAYS} days if they keep it, and while an introduction that came from it is live. If they pass, their view ends.`,
+        `If you answer a question, the person who asked can read your profile until they decide about your answer, or until it goes back to you unread. After they decide, they can read it for ${KEEP_DAYS} days more, whether they keep it or pass. Keeping and passing end on the same day on purpose, so that nothing you can see tells you which it was. While an introduction that came from your answer is live, they can read your profile for as long as it lasts.`,
         "If you introduce yourself to someone, that person can see part of your profile at once and the rest only after they say yes. If you withdraw, or they step back, or they do not respond in time, their view ends.",
         "Blocking ends every view in both directions. A profile that is paused, suspended or hidden for review is seen by no one.",
         `Before an introduction, the person answering your question sees only a short description of you, with no name and no photo. For example: "${EXAMPLE_STUB}" The age is a band ${AGE_BAND_YEARS} years wide, never your exact age. Your languages appear only if you tick that they should.`,
         "The reveal is in stages. When you introduce yourself, the other person first sees your first name, age, photo, city, your three lines and your opening line. What you do, your college (if you show it), your home state and your languages appear only after they say yes. Your employer is never shown to anyone.",
         `The person who answered never learns whether an answer was kept or passed. They see only "read". Tags left on answers reach their writer only as totals, and only once ${TAG_SUPPRESSION_MIN} different readers have tagged, so no single reader can be picked out.`,
-        "Seen by is your own list of everyone who can see your profile right now, why, since when, and whether they have opened it. A new member's list is empty. If you answered a question and the asker has not introduced themselves, they appear on your list only as the person who asked that question, never by name.",
+        "Seen by is your own list of everyone who can see your profile right now, why, since when and until when. A new member's list is empty. If you answered a question and the asker has not introduced themselves, they appear on your list only as the person who asked that question: never by name, and without saying whether they opened your profile. For someone the list does name, it shows when they last opened it.",
         "Photos are served through the same rule as profiles. There is no address at which a photo can be fetched by someone who may not see the profile.",
         "One limit, stated plainly: a web page cannot stop a screenshot. Someone you have let see your profile can copy what they see.",
         "Whoever reviews reports sees each report and what the reporter wrote. In this demo the Founder login stands in for that person, and it also shows the consent log and the ledger.",
@@ -121,7 +129,7 @@ export const PRIVACY_DOC: Doc = {
       heading: "Export and deletion",
       paragraphs: [
         "Export: your Account page gives you everything held about you as one file, in a format a program can read (JSON).",
-        "Deletion: your Account page deletes your account, and the deletion is real and immediate. Your profile, photo, questions, answers, introductions, consents, blocks, avoid list and sign-in sessions are removed. Conversations you were part of are removed for both people.",
+        "Deletion: your Account page deletes your account, and the deletion is real and immediate. Your profile, photo, questions, answers, introductions, consents, avoid list and sign-in sessions are removed. Conversations you were part of are removed for both people, and if someone had paid to talk to you in one that was still going, their fee goes back.",
         "Deleting your account cannot reach what another person has already copied or screenshotted.",
         "A few things survive deletion, each stripped of your identity. This prototype has no clean-up job, so they stay until the demo is reset. A live service would fix a period for each and print it here: [retention period for reports], [retention period for payment records].",
         "What survives, and why:",
@@ -130,14 +138,15 @@ export const PRIVACY_DOC: Doc = {
         "A report about you stays. Its link to your account is cleared and a hashed reference is left in its place, with what the reporter wrote. Why: deleting an account must not be a way to escape a review.",
         "A report you made stays, without your identity. Why: the person you reported should still be reviewed.",
         "Payment records stay, with the link to you cleared: amount, date, status. Why: accounts have to add up.",
-        "Lines in the event log stay, with the link to you cleared. Why: the city's published counts should not change because someone left.",
+        "Lines in the event log stay, with the link to you cleared. Why: counts of how the service was used should not change because someone left.",
+        "If you verified with an eLitmus record, a short record under that record's candidate id, with no name, email or profile: whether your membership was suspended, the blocks between you and other members, whether your free first introduction and this year's waiver were used, and any lockout still running. Why: deleting an account and joining again must not lift a suspension, undo a block or give a second free introduction. If you join again with the same record, all of it carries over to the new account, and a report about you still waiting for review follows you too. After a suspension, joining again with that record is refused. Its limit: an account checked by invitation has no record to keep it under.",
       ],
     },
     {
       heading: "How long things are kept",
       paragraphs: [
         "While you have an account, what you gave stays until you change or delete it. Sign-in sessions expire by themselves.",
-        `Two rules would stop a live service from deleting everything at once. First, a CERT-In direction that is in force today requires system logs to be kept for a rolling ${STATUTORY.logRetentionDays} days, inside India. Second, as the research for this prototype read the new data protection rules, from about May 2027 a service must keep personal data and logs for at least one year.`,
+        `Two rules would stop a live service from deleting everything at once. First, a CERT-In direction that is in force today requires system logs to be kept for a rolling ${LOG_RETENTION_DAYS} days, inside India. Second, as the research for this prototype read the new data protection rules, from about May 2027 a service must keep personal data and logs for at least one year.`,
         "This prototype's software keeps no system logs of its own, so neither rule bites here. A live service would keep them for those periods, and this page would have to say that those logs outlive an account.",
       ],
     },
@@ -155,7 +164,7 @@ export const PRIVACY_DOC: Doc = {
         "India's Digital Personal Data Protection Act 2023 is only partly in force. Its commencement was notified on 13 November 2025, but so far only the provisions on the Data Protection Board and on Consent Managers are live. Compliance trackers checked in October and November 2026 showed the Board with no Chairperson or Members. Those trackers are vendor sites, so that point is likely, not certain.",
         "The Act's main duties (notice, consent, your rights over your data, breach reporting and penalties) begin about 13 May 2027. Law firms work the exact day out as 12, 13 or 14 May 2027. A proposal reported in January 2026 to shorten the wait had not been notified, as far as the same trackers showed.",
         "Until then the rules that apply are Section 43A of the Information Technology Act and the Sensitive Personal Data Rules of 2011. Under them sexual orientation is sensitive personal data, consent must be given in writing, information must be used for the purpose it was collected for, and consent can be withdrawn. Lawyers disagree on whether the purpose rule covers all personal information or only sensitive data. This product applies it to everything.",
-        `Also in force today: the Intermediary Rules of 2021 as amended in February 2026, which set the ${TAKEDOWN_HOURS}-hour limit described on the grievance page, and CERT-In's directions, which require listed cyber incidents, including a data breach, to be reported within ${STATUTORY.incidentReportHours} hours of noticing them.`,
+        `Also in force today: the Intermediary Rules of 2021 as amended in February 2026, which set the ${TAKEDOWN_HOURS}-hour limit described on the grievance page, and CERT-In's directions, which require listed cyber incidents, including a data breach, to be reported within ${INCIDENT_REPORT_HOURS} hours of noticing them.`,
         `${APP_NAME} is built to the 2027 standard now: one consent per item, a stated purpose for each, withdrawal as easy as consent, a consent log, export and deletion. The reasons are simple. A service launched today would still be running when the duties begin, and the Act puts the burden of proving consent on the service.`,
         `The service is for adults only. From about May 2027 the new rules require a parent's verifiable consent for anyone under 18, and they exempt processing done to confirm that a person is not a child. Your year of birth is kept for exactly that check.`,
         "None of this is legal advice, and no lawyer has reviewed this page. A live service would have counsel review every page before launch.",

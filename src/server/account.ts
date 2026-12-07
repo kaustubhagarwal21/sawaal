@@ -1,6 +1,6 @@
 import "server-only";
 
-import { asc, count, eq, inArray, or } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNotNull, or } from "drizzle-orm";
 
 import type { Db } from "@/db";
 import {
@@ -18,9 +18,12 @@ import {
   users,
 } from "@/db/schema";
 
+import { liveIntroductionAt } from "./lapses";
 import { recordEvent } from "./notices";
+import { REFUND_REASONS, refundIntroductionFee } from "./refunds";
 import { fail, type Result } from "./result";
-import { subjectRefFor } from "./safety";
+import { subjectRefFor, tellIntroductionEnded } from "./safety";
+import { writeTombstone } from "./tombstones";
 
 /**
  * A member's two rights over their own data: to see all of it, and to have
@@ -257,10 +260,23 @@ export async function exportMyData(db: Db, userId: string, now: Date) {
     orders: paid,
     reportsFiled: filed,
     notices,
+    // Not data held about them, but what deleting the account would leave behind, so the file answers that too.
+    keptIfYouDeleteThisAccount: [...KEPT_AFTER_DELETION],
   };
 }
 
 export type MyData = NonNullable<Awaited<ReturnType<typeof exportMyData>>>;
+
+/**
+ * What survives a deletion, in the words the account page and the export use.
+ * The privacy page says the same at more length.
+ */
+export const KEPT_AFTER_DELETION = [
+  "Reports about you, with a hashed reference in place of your account, so that leaving is not a way out of a review.",
+  "Reports you made, without your name, so that the person you reported is still reviewed.",
+  "Payment records, with the link to you cleared, because accounts must add up.",
+  "If you verified with an eLitmus record: under that record's candidate id, whether your membership was suspended, the blocks between you and others, whether your free first introduction and this year's waiver were used, and any lockout still running. If you join again with the same record, these carry over; after a suspension, joining again is refused.",
+] as const;
 
 /**
  * Deletes a member's account and everything attached to it, for good. Always
@@ -270,11 +286,18 @@ export type MyData = NonNullable<Awaited<ReturnType<typeof exportMyData>>>;
  * questions, answers, introductions, messages, blocks and notices with it:
  * the database is set up so that they cannot exist without their owner.
  *
- * Two things are kept, with the link to the person cleared, and the privacy
- * page says so:
- *   - orders, because accounts of money received must survive;
- *   - reports about this person, which keep only a hash reference, so that
- *     deleting an account is not a way to escape a review.
+ * Before that, in the same transaction, the few things that must outlive the
+ * account are written down (`KEPT_AFTER_DELETION`):
+ *   - every fee paid to talk to her in a conversation that is still open
+ *     goes back: the conversation disappears for him too;
+ *   - the people she was introduced to keep their own history of fees: if
+ *     one of them used his free first introduction or his waiver on her, his
+ *     member row now says so, as the introduction that showed it is going;
+ *   - if she verified with an eLitmus record, its tombstone (tombstones.ts);
+ *   - reports about her keep only a hash reference.
+ * Orders are kept with the link to the person cleared. Afterwards everyone
+ * whose introduction with her was still going is told, in the same neutral
+ * words a block or a suspension uses, that it has ended.
  *
  * A demo persona is refused. Every visitor signs in to the same few personas,
  * and the demo can put a persona's activity back but cannot bring back a
@@ -294,15 +317,78 @@ export async function deleteMyAccount(
     );
   }
 
-  const removed = await db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
+    const live = await tx
+      .select({
+        id: introductions.id,
+        askerId: introductions.askerId,
+        answererId: introductions.answererId,
+        status: introductions.status,
+        feeBasis: introductions.feeBasis,
+      })
+      .from(introductions)
+      .where(and(or(eq(introductions.askerId, userId), eq(introductions.answererId, userId)), liveIntroductionAt(now)))
+      .for("update");
+    for (const introduction of live) {
+      if (introduction.askerId === userId && introduction.status === "open" && introduction.feeBasis === "paid") {
+        await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
+      }
+    }
+
+    await carryFeeHistoryOfOthers(tx, userId);
+    const subjectRef = subjectRefFor(userId);
+    await writeTombstone(tx, userId, subjectRef, now);
     // The reference was written when each report was filed. Writing it again
     // here costs nothing and makes sure it is right before the id disappears.
-    await tx.update(reports).set({ subjectRef: subjectRefFor(userId) }).where(eq(reports.subjectId, userId));
-    return tx.delete(users).where(eq(users.id, userId)).returning({ id: users.id });
-  });
-  if (removed.length === 0) return fail("not_found", "We could not find that account.");
+    await tx.update(reports).set({ subjectRef }).where(eq(reports.subjectId, userId));
 
+    const removed = await tx.delete(users).where(eq(users.id, userId)).returning({ id: users.id });
+    const others = live.map((introduction) =>
+      introduction.askerId === userId ? introduction.answererId : introduction.askerId,
+    );
+    return { deleted: removed.length > 0, others: [...new Set(others)] };
+  });
+  if (!outcome.deleted) return fail("not_found", "We could not find that account.");
+
+  for (const other of outcome.others) await tellIntroductionEnded(db, other, now);
   // Counted for the founder's page, with nothing that says whose account it was.
   await recordEvent(db, { type: "account_deleted", now });
   return { ok: true, deleted: true };
+}
+
+/**
+ * Whether a man has used his free first introduction, and when he last used
+ * his yearly waiver, is read from his introductions. Those made to him by the
+ * member being deleted are about to disappear with her account, so what they
+ * show is written on his own row first. Otherwise her leaving would give him
+ * a second free introduction or a second waiver in a year.
+ */
+async function carryFeeHistoryOfOthers(tx: Db, userId: string): Promise<void> {
+  const yeses = await tx
+    .select({
+      answererId: introductions.answererId,
+      feeBasis: introductions.feeBasis,
+      respondedAt: introductions.respondedAt,
+      firstFreeUsedAt: members.firstFreeUsedAt,
+      waiverUsedAt: members.waiverUsedAt,
+    })
+    .from(introductions)
+    .innerJoin(members, eq(members.userId, introductions.answererId))
+    .where(
+      and(
+        eq(introductions.askerId, userId),
+        isNotNull(introductions.feeBasis),
+        isNotNull(introductions.respondedAt),
+      ),
+    );
+  for (const yes of yeses) {
+    if (yes.respondedAt === null || yes.answererId === userId) continue;
+    const firstFreeUsedAt =
+      yes.firstFreeUsedAt === null || yes.respondedAt < yes.firstFreeUsedAt ? yes.respondedAt : yes.firstFreeUsedAt;
+    const waiverUsedAt =
+      yes.feeBasis === "waiver" && (yes.waiverUsedAt === null || yes.respondedAt > yes.waiverUsedAt)
+        ? yes.respondedAt
+        : yes.waiverUsedAt;
+    await tx.update(members).set({ firstFreeUsedAt, waiverUsedAt }).where(eq(members.userId, yes.answererId));
+  }
 }

@@ -131,7 +131,8 @@ describe("the demo catches up before anything is read", () => {
 
     expect(context.user).toBeNull();
     expect(await db.select({ id: users.id }).from(users).where(eq(users.email, demoEmail("ananya")))).toHaveLength(1);
-    expect(ensureDemo).toHaveBeenCalledWith(db, context.now);
+    // Reading the public numbers is not a visit: it never restores the personas after a quiet spell.
+    expect(ensureDemo).toHaveBeenCalledWith(db, context.now, { countsAsUse: false });
   });
 
   it("but not in the demo bar, which is drawn beside a signed-in page and must not take the page's turn", async () => {

@@ -6,11 +6,12 @@ import { describe, expect, it } from "vitest";
 import { AUTO_HIDE_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
 import { GRIEVANCE_DAYS, INTRODUCTION_FEE_INR, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
-import { blocks, events, introductions, members, orders, outbox, reports, users } from "@/db/schema";
+import { blocks, events, introductions, members, messages, orders, outbox, reports, tombstones, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { REFUND_REASONS } from "./refunds";
 import {
   REPORT_DETAILS_MAX_CHARS,
   blockByAnswer,
@@ -126,6 +127,50 @@ describe("blocking", () => {
     const row = await introductionRow(db, introduction.id);
     expect(row).toMatchObject({ status: "closed", endedBy: rohit.id, endReason: "blocked" });
     expect(row.endedAt?.getTime()).toBe(later.getTime());
+  });
+
+  it("returns his fee when she blocks him after his paid yes without having written, as a withdrawal would", async () => {
+    const { db, ananya, rohit, introduction } = await introduced();
+    await db
+      .update(introductions)
+      .set({ feeBasis: "paid", respondedAt: NOW })
+      .where(eq(introductions.id, introduction.id));
+    await paidBy(db, rohit.id, introduction.id);
+    const later = addDays(NOW, 3);
+
+    await blockMember(db, ananya.id, rohit.id, later);
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.endedWithoutReply });
+    expect(order.refundedAt?.getTime()).toBe(later.getTime());
+    // What he is told about the money never says that he was blocked.
+    const refundNotice = (await noticesFor(db, rohit.id)).find((notice) => notice.subject.includes("refunded"));
+    expect(`${refundNotice?.subject} ${refundNotice?.body}`.toLowerCase()).not.toContain("block");
+  });
+
+  it("keeps his fee when he is the one who blocks, or when she had written and the day had passed", async () => {
+    for (const who of ["he blocks", "she wrote"] as const) {
+      const { db, ananya, rohit, introduction } = await introduced();
+      await db
+        .update(introductions)
+        .set({ feeBasis: "paid", respondedAt: NOW })
+        .where(eq(introductions.id, introduction.id));
+      await paidBy(db, rohit.id, introduction.id);
+      if (who === "she wrote") {
+        await db.insert(messages).values({ introductionId: introduction.id, senderId: ananya.id, body: "Hi.", createdAt: addHours(NOW, 1) });
+        await blockMember(db, ananya.id, rohit.id, addDays(NOW, 3));
+      } else {
+        await blockMember(db, rohit.id, ananya.id, addHours(NOW, 1));
+      }
+      expect((await db.select().from(orders))[0].status, who).toBe("paid");
+    }
+  });
+
+  it("leaves an offer whose time had already run out to be written down as a lapse", async () => {
+    const { db, ananya, rohit, introduction } = await introduced("offered");
+
+    expect(await blockMember(db, ananya.id, rohit.id, addHours(NOW, 80))).toEqual({ ok: true, introductionsEnded: 0 });
+    expect((await introductionRow(db, introduction.id)).status).toBe("offered");
   });
 
   it("leaves alone an introduction that had already ended, and introductions with other people", async () => {
@@ -291,6 +336,53 @@ describe("filing a report", () => {
     expect(await profileAccess(db, rohit.id, ananya.id, NOW)).toBe("none");
     // The reporter is not hidden.
     expect((await memberRow(db, rohit.id)).hiddenPendingReview).toBe(false);
+  });
+
+  it("hides on one reporter's word only once: a second serious report by the same person is filed but hides nothing", async () => {
+    const { db, ananya, rohit } = await introduced();
+    const founder = await makeFounder(db);
+    const first = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+    if (!first.ok) throw new Error("the report should have been accepted");
+    await resolveReport(db, founder.id, first.reportId, "dismissed", addHours(NOW, 1));
+
+    const again = await reportMember(
+      db,
+      rohit.id,
+      { subjectId: ananya.id, category: "fake_or_impersonation", details: "" },
+      addHours(NOW, 2),
+    );
+
+    expect(again).toMatchObject({ ok: true, hiddenNow: false });
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+    expect(await db.select().from(reports)).toHaveLength(2);
+  });
+
+  it.each([
+    ["paused", { status: "paused" as const }],
+    ["suspended", { status: "suspended" as const }],
+    ["hidden for review", { hiddenPendingReview: true }],
+  ])("hides nothing on the word of a reporter who is %s, though the report is filed", async (_, standing) => {
+    const { db, ananya, rohit } = await introduced();
+    await db.update(members).set(standing).where(eq(members.userId, rohit.id));
+
+    const result = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+
+    expect(result).toMatchObject({ ok: true, hiddenNow: false });
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+  });
+
+  it("dates the hide, so an offer she made in that time costs its answerer no lockout", async () => {
+    const { db, ananya, rohit } = await introduced();
+    await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+    expect((await memberRow(db, ananya.id)).lastOutOfViewAt).toEqual(NOW);
+  });
+
+  it("refuses an id that is not shaped like one, in the words used for a stranger", async () => {
+    const { db, ananya } = await introduced();
+    expect(await reportMember(db, ananya.id, { subjectId: "not-an-id", ...harassment }, NOW)).toMatchObject({
+      ok: false,
+      error: "no_contact",
+    });
   });
 
   it("records that a report was filed, for the founder's page", async () => {
@@ -690,25 +782,72 @@ describe("deciding on a report", () => {
     expect(await noticesFor(db, kabir.id)).toHaveLength(0);
   });
 
-  it("suspended: refunds nothing when the report names no introduction", async () => {
+  it("suspended: returns the fee of every conversation it ends with someone who paid to talk to her, named or not", async () => {
     const { db, ananya, rohit, introduction } = await introduced();
     const founder = await makeFounder(db);
     await paidBy(db, rohit.id, introduction.id);
+    // The report names no introduction: the suspension still ends this one, which he paid for.
     const filed = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "harassment", details: "" }, NOW);
     if (!filed.ok) throw new Error("the report should have been accepted");
 
-    expect(await resolveReport(db, founder.id, filed.reportId, "suspended", LATER)).toMatchObject({ ok: true, refundedInr: 0 });
+    expect(await resolveReport(db, founder.id, filed.reportId, "suspended", LATER)).toMatchObject({
+      ok: true,
+      refundedInr: INTRODUCTION_FEE_INR,
+    });
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.endedEarly });
+    // The words say nothing about why it ended.
+    expect(order.refundReason?.toLowerCase()).not.toMatch(/suspend|report|review|block/);
+  });
+
+  it("dismissed: refunds nothing", async () => {
+    const { db, founder, rohit, reportId, introduction } = await reported();
+    await paidBy(db, rohit.id, introduction.id);
+
+    expect(await resolveReport(db, founder.id, reportId, "dismissed", LATER)).toMatchObject({ ok: true, refundedInr: 0 });
     const [order] = await db.select().from(orders);
     expect(order.status).toBe("paid");
   });
 
-  it.each(["dismissed", "warned"] as const)("%s: refunds nothing", async (action) => {
+  it("warned: upholds the report, so the fee he paid for the introduction it names goes back, and they may go on talking", async () => {
     const { db, founder, rohit, reportId, introduction } = await reported();
     await paidBy(db, rohit.id, introduction.id);
 
-    expect(await resolveReport(db, founder.id, reportId, action, LATER)).toMatchObject({ ok: true, refundedInr: 0 });
+    expect(await resolveReport(db, founder.id, reportId, "warned", LATER)).toMatchObject({
+      ok: true,
+      refundedInr: INTRODUCTION_FEE_INR,
+    });
     const [order] = await db.select().from(orders);
-    expect(order.status).toBe("paid");
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.reportUpheld });
+    expect(order.refundedAt?.getTime()).toBe(LATER.getTime());
+    expect((await introductionRow(db, introduction.id)).status).toBe("open");
+  });
+
+  it.each(["warned", "suspended"] as const)("%s: never returns a fee to the member reported, though he paid", async (action) => {
+    const { db, ananya, rohit, introduction } = await introduced();
+    const founder = await makeFounder(db);
+    await paidBy(db, rohit.id, introduction.id);
+    // She reports him, about the introduction he paid for.
+    const filed = await reportMember(
+      db,
+      ananya.id,
+      { subjectId: rohit.id, introductionId: introduction.id, category: "asked_for_money", details: "" },
+      NOW,
+    );
+    if (!filed.ok) throw new Error("the report should have been accepted");
+
+    expect(await resolveReport(db, founder.id, filed.reportId, action, LATER)).toMatchObject({ ok: true, refundedInr: 0 });
+    expect((await db.select().from(orders))[0].status).toBe("paid");
+  });
+
+  it("suspended after the member deleted the account: notes the suspension on what the account left behind", async () => {
+    const { db, founder, ananya, reportId } = await reported();
+    await db.insert(tombstones).values({ candidateId: "1234567", subjectRef: subjectRefFor(ananya.id), deletedAt: NOW });
+    await db.delete(users).where(eq(users.id, ananya.id));
+
+    expect((await resolveReport(db, founder.id, reportId, "suspended", LATER)).ok).toBe(true);
+    const [left] = await db.select().from(tombstones);
+    expect(left.suspendedAt?.getTime()).toBe(LATER.getTime());
   });
 
   it("keeps a profile hidden while another serious report about the same person is still waiting", async () => {

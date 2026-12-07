@@ -14,6 +14,7 @@ import {
   FOLLOWUP_REPLY_HOURS,
   GRIEVANCE_DAYS,
   INTRODUCTION_FEE_INR,
+  KEEP_DAYS,
   QUESTION_OPEN_DAYS,
   REFUND_IF_SILENT_DAYS,
   REFUND_IF_WITHDRAWN_HOURS,
@@ -349,22 +350,36 @@ const EVIDENCE = {
   },
   sirenClosed: {
     claim:
-      "Siren (Seattle, 2014 to 2017) let women control their own visibility: men answered a daily Question of the Day and a woman made herself visible only to a man whose answer she liked. It closed on 7 April 2017 after running out of money. Found during a hostile review of my concept; I have not re-read the article since.",
-    source: "GeekWire, 2017",
+      "Siren was founded in Seattle in 2014 by Susie Lee and Katrina Hess, and women controlled who could see them. It announced its closure on 4 April 2017 and closed on 7 April, out of money after its lead investor, Blackrun Ventures, did not complete its commitment. One news report; no usage figures were published.",
+    source: "GeekWire, April 2017",
     url: "https://www.geekwire.com/2017/dating-app-siren-empowered-women-shuts-running-money/",
+    confidence: "medium",
+  },
+  sirenQuestion: {
+    claim:
+      "Anyone on Siren could answer its daily question, not only men, and a woman chose whom to let see her. A feature from 2015, while the app was running.",
+    source: "The World (PRI), 3 February 2015",
+    url: "https://theworld.org/stories/2015/02/03/dating-site-gives-women-more-control",
     confidence: "medium",
   },
   theCatch: {
     claim:
-      "The Catch (San Francisco, 2015 to 2016) had a woman pose questions to a small group of men and judge the answers without seeing who wrote which. The same review found no coverage after 2016 and could not confirm what became of it.",
+      "On The Catch, founded by Shannon Ong, a woman first chose men from their profiles. The first four to accept took part: she asked three questions and rated the answers without knowing who wrote which. The latest coverage I found is of its iPhone launch in March 2016, and what became of it is not known.",
     source: "TechCrunch, 12 February 2015",
     url: "https://techcrunch.com/2015/02/12/swiper-no-swiping/",
-    confidence: "low",
+    confidence: "medium",
   },
   pickable: {
     claim:
-      "Pickable (2018) gave women no profile, name or photo: they browsed unseen while only men were visible. It was acquired by the dating app Once in May 2019. Its user figures came from the company, and no independent report of what happened later was found.",
-    source: "Mobile Marketing Magazine",
+      "Pickable let women browse without a profile of their own while only men were visible. Reported in October 2018, at launch, from the company's own description.",
+    source: "Global Dating Insights, 22 October 2018",
+    url: "https://www.globaldatinginsights.com/news/new-dating-app-pickable-lets-women-browse-anonymously/",
+    confidence: "medium",
+  },
+  pickableBought: {
+    claim:
+      "The dating app Once bought Pickable in a deal dated early May 2019, reported on 28 May 2019. TechCrunch called Pickable a Once spin-out in January 2021; nothing later about it was found.",
+    source: "Mobile Marketing Magazine, 28 May 2019",
     url: "https://mobilemarketingmagazine.com/once-buys-anonymous-dating-app-for-women-pickable/",
     confidence: "medium",
   },
@@ -437,7 +452,7 @@ export const DECISIONS: Decision[] = [
   {
     id: "eight-no-timer",
     title: "Eight answers, and no clock on her",
-    decision: `A question closes at ${ANSWERS_PER_QUESTION} answers. She is never timed, and one tap passes on every answer she has not decided. The countdowns run on him: ${RESPONSE_WINDOW_HOURS} hours to say yes or step back. An answer she has not decided on after ${UNREAD_RETURN_DAYS} days simply goes back to its writer, so his turn is not stuck.`,
+    decision: `A question closes at ${ANSWERS_PER_QUESTION} answers. She is never timed, and one tap passes on every answer she has not decided. The countdowns run on him: ${RESPONSE_WINDOW_HOURS} hours to say yes or step back. An answer she has not decided on after ${UNREAD_RETURN_DAYS} days goes back to its writer, so his turn is not stuck.`,
     why: "Eight is a few minutes of reading and enough to choose from, and people accept less as the options pile up. Timers on the scarce side have just been given up by the app that made them famous. I would sooner cap the pile than rush the reader.",
     evidence: [EVIDENCE.choiceOverload, EVIDENCE.bumbleScrapsTimers],
     rejected: [
@@ -530,10 +545,33 @@ export const DECISIONS: Decision[] = [
       "The share of introductions answered yes. Under 60%, her reveal is turning into rejections, and I move to authorising the fee when he writes his answer.",
   },
   {
+    id: "seen-by-honest",
+    title: "Seen by is honest, so a keep and a pass look the same",
+    decision: `Seen by lists everyone who can read your profile right now, why, and until when. Once an asker decides on your answer, a keep and a pass both leave your profile readable to her for ${KEEP_DAYS} more days, so the list looks the same either way. Someone who has not introduced herself appears only as the person who asked that question, with no name and no word on whether she opened your profile.`,
+    why: `He may only ever learn that his answer was read. In my first version a pass ended her view at once and a keep lasted ${KEEP_DAYS} days, so an honest list would have told him which she chose. I would sooner make both last equally long than make the list lie. The price is small: after a pass she can still open a profile she has read.`,
+    evidence: [],
+    rejected: [
+      {
+        option: "Ending her view the moment she passes",
+        reason: "Then his Seen by list becomes a way to watch for passes.",
+      },
+      {
+        option: "Leaving people who have not introduced themselves off the list",
+        reason: "Then the list would hide someone who can read his profile, and it would no longer be honest.",
+      },
+      {
+        option: "Showing when an unnamed asker last opened his profile",
+        reason: "One opening time on two of his lines would tell him that both questions came from one person.",
+      },
+    ],
+    assumption:
+      "No evidence to cite: this is a rule of the design. I assume that a profile staying readable for a while after a pass costs an answerer less than learning that he was passed.",
+  },
+  {
     id: "price-at-his-yes",
     title: `${FEE}, and only at his yes`,
-    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to an introduction from a named person. ${FIRST_INTRODUCTION_FREE ? "His first is free, and he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she sends nothing for ${REFUND_IF_SILENT_DAYS} days, if she withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours, or if a report is upheld.`,
-    why: `The brief says users will not pay and use the free part. I agree, so the free part is the whole product, and the charge sits at the one moment when something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief already charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
+    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to an introduction from a named person. ${FIRST_INTRODUCTION_FREE ? "His first is free, and he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she sends nothing for ${REFUND_IF_SILENT_DAYS} days, if she ends it without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours, or if a report is upheld.`,
+    why: `The brief says users will not pay and use the free part. I agree, so the free part is the whole product, and the charge sits at the moment something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief already charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
     evidence: [
       EVIDENCE.subscriptionConversion,
       EVIDENCE.naukriConversion,
@@ -722,8 +760,14 @@ export const DECISIONS: Decision[] = [
     title: "This mechanic is not new",
     decision:
       "I say this first, here and in my written answers. Siren ran almost this loop in Seattle from 2014 to 2017. The Catch ran blind answers to a woman's questions in 2015. Pickable took women out of the listing in 2018. I am not claiming an invention.",
-    why: "As far as I could establish, Siren closed for lack of money, The Catch left no coverage that I could find after 2016, and Pickable was bought in 2019. Four things differ here. The cohort is closed and identity-checked. She asks her own private question of eight people, not a public question of the day. Attention is counted and shared out for a four-to-one pool. And it is a bootstrapped pilot that charges at an outcome and has a kill line, not a venture-funded launch.",
-    evidence: [EVIDENCE.sirenClosed, EVIDENCE.theCatch, EVIDENCE.pickable],
+    why: "Siren closed when its lead investor did not complete its funding, The Catch has no coverage I could find after March 2016, and Once bought Pickable in 2019. Four things differ here. The cohort is closed and identity-checked. She asks her own private question of eight people she has not picked, not a public question of the day. Attention is counted and shared out for a four-to-one pool. And it is a bootstrapped pilot that charges at an outcome and has a kill line, not a venture-funded launch.",
+    evidence: [
+      EVIDENCE.sirenClosed,
+      EVIDENCE.sirenQuestion,
+      EVIDENCE.theCatch,
+      EVIDENCE.pickable,
+      EVIDENCE.pickableBought,
+    ],
     rejected: [
       {
         option: "Presenting the mechanic as original",
@@ -736,7 +780,7 @@ export const DECISIONS: Decision[] = [
       },
     ],
     assumption:
-      "That Siren failed for want of money and not because the loop stopped working. I have one news report for that and no usage data, so I hold it loosely. These precedents came from a handful of searches during a hostile review of my concept. There may be others I missed, and I still owe each source a second reading.",
+      "That Siren failed for want of money and not because the loop stopped working. I have one news report for that and no usage data, so I hold it loosely. These precedents came from a handful of searches during a hostile review of my concept, and I have since re-read each source. There may be others I missed.",
   },
   {
     id: "auto-hide",

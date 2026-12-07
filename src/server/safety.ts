@@ -10,19 +10,19 @@ import {
   REPORT_ACTIONS,
   REPORT_CATEGORIES,
   REPORT_CATEGORY_LABELS,
-  type IntroductionStatus,
   type ReportAction,
   type ReportCategory,
   type ReportStatus,
 } from "@/config/options";
 import { GRIEVANCE_DAYS, REPORT_DETAILS_MAX_CHARS, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
-import { answers, blocks, introductions, members, questions, reports, users } from "@/db/schema";
+import { answers, blocks, introductions, members, questions, reports, tombstones, users } from "@/db/schema";
+import { isId } from "@/lib/ids";
 import { addDays, addHours } from "@/lib/time";
 
-import { isId } from "./eligibility";
+import { liveIntroductionAt } from "./lapses";
 import { notify, recordEvent } from "./notices";
-import { refundIntroductionFee } from "./refunds";
+import { REFUND_REASONS, refundIntroductionFee, refundWhenAskerEnds } from "./refunds";
 import { fail, type Result } from "./result";
 
 /**
@@ -36,9 +36,6 @@ import { fail, type Result } from "./result";
 
 /** How much a member may write when describing what happened; the value lives in the rules. */
 export { REPORT_DETAILS_MAX_CHARS };
-
-/** An introduction that is still going: waiting for his answer, or in conversation. */
-const LIVE: IntroductionStatus[] = ["offered", "open"];
 
 export async function isFounder(db: Db, userId: string): Promise<boolean> {
   const rows = await db.select({ role: users.role }).from(users).where(eq(users.id, userId)).limit(1);
@@ -77,7 +74,7 @@ function otherSide(introduction: { askerId: string; answererId: string }, member
  * Tells someone that an introduction of theirs is over, and nothing more:
  * not that they were blocked, and not that the other person was reported.
  */
-async function tellIntroductionEnded(db: Db, toUserId: string, now: Date): Promise<void> {
+export async function tellIntroductionEnded(db: Db, toUserId: string, now: Date): Promise<void> {
   await notify(db, {
     toUserId,
     subject: "An introduction has ended",
@@ -93,9 +90,17 @@ export type BlockError = "cannot_block_self" | "not_found";
 
 /**
  * Blocks a member. From then on neither can see the other, and any
- * introduction still going between them ends at once.
+ * introduction still going between them ends at once. (An offer whose time
+ * had already run out is not going: it lapsed, and is left to be written
+ * down as a lapse.)
  *
- * The blocked person is told only that the introduction has ended.
+ * When she blocks someone who had said yes to her and paid, the refund rule
+ * of a withdrawal applies (`refundWhenAskerEnds`): a block is one more way of
+ * ending it, and must not be a way to keep his fee. When he blocks her, he
+ * chose to end it, and nothing goes back.
+ *
+ * The blocked person is told only that the introduction has ended, and a
+ * refund, if any, gives the same reasons as after a withdrawal or a close.
  */
 export async function blockMember(
   db: Db,
@@ -104,23 +109,35 @@ export async function blockMember(
   now: Date,
 ): Promise<Result<{ introductionsEnded: number }, BlockError>> {
   if (blockerId === blockedId) return fail("cannot_block_self", "You cannot block yourself.");
+  const notFound = fail("not_found", "We could not find that member.");
+  if (!isId(blockedId)) return notFound;
 
   const known = await db.select({ id: users.id }).from(users).where(eq(users.id, blockedId)).limit(1);
-  if (known.length === 0) return fail("not_found", "We could not find that member.");
+  if (known.length === 0) return notFound;
 
-  // The block and the ending of the introduction must both happen: a block
-  // that left a conversation open would not be a block.
+  // The block, the ending of the introduction and any refund must all happen:
+  // a block that left a conversation open would not be a block.
   const ended = await db.transaction(async (tx) => {
     await tx.insert(blocks).values({ blockerId, blockedId, at: now }).onConflictDoNothing();
-    return tx
-      .update(introductions)
-      .set({ status: "closed", endedAt: now, endedBy: blockerId, endReason: "blocked" })
-      .where(and(introductionBetween(blockerId, blockedId), inArray(introductions.status, LIVE)))
-      .returning({ id: introductions.id });
+    // Held while the refund is decided, as a withdrawal holds it.
+    const live = await tx
+      .select()
+      .from(introductions)
+      .where(and(introductionBetween(blockerId, blockedId), liveIntroductionAt(now)))
+      .for("update");
+    for (const introduction of live) {
+      const refundReason = introduction.askerId === blockerId ? await refundWhenAskerEnds(tx, introduction, now) : null;
+      await tx
+        .update(introductions)
+        .set({ status: "closed", endedAt: now, endedBy: blockerId, endReason: "blocked" })
+        .where(eq(introductions.id, introduction.id));
+      if (refundReason !== null) await refundIntroductionFee(tx, introduction.id, refundReason, now);
+    }
+    return live.length;
   });
 
-  if (ended.length > 0) await tellIntroductionEnded(db, blockedId, now);
-  return { ok: true, introductionsEnded: ended.length };
+  if (ended > 0) await tellIntroductionEnded(db, blockedId, now);
+  return { ok: true, introductionsEnded: ended };
 }
 
 /** The one refusal for an answer that is not the actor's, whether or not it exists. */
@@ -178,6 +195,8 @@ export type ReportError =
   | "not_your_introduction"
   | "no_contact";
 
+const NO_CONTACT = "You can report only someone you have been in contact with here.";
+
 function isReportCategory(value: string): value is ReportCategory {
   return (REPORT_CATEGORIES as readonly string[]).includes(value);
 }
@@ -225,6 +244,30 @@ export async function reportMember(
 }
 
 /**
+ * Whether a report may hide its subject on the reporter's word alone, before
+ * a person has looked. Hiding first is there to meet a two-hour legal clock,
+ * not to hand anyone a switch: so only a member in good standing (active and
+ * not hidden themselves) can trigger it, and only once for any one person.
+ * A second complaint by the same reporter about the same person is still
+ * filed and reviewed, but hides nothing; nor does any complaint from someone
+ * paused, suspended or hidden.
+ */
+async function mayHideOnTheirWord(tx: Db, reporterId: string, subjectId: string): Promise<boolean> {
+  const [reporter] = await tx
+    .select({ status: members.status, hidden: members.hiddenPendingReview })
+    .from(members)
+    .where(eq(members.userId, reporterId))
+    .limit(1);
+  if (!reporter || reporter.status !== "active" || reporter.hidden) return false;
+  const earlier = await tx
+    .select({ id: reports.id })
+    .from(reports)
+    .where(and(eq(reports.reporterId, reporterId), eq(reports.subjectId, subjectId)))
+    .limit(1);
+  return earlier.length === 0;
+}
+
+/**
  * Checks and stores a report. `mayHideAtOnce` is false when the reporter must
  * not be able to take a profile down before a person has looked: the report
  * is then filed for review like any other, whatever its category.
@@ -245,10 +288,16 @@ async function fileReport(
     return fail("details_too_long", `Please keep the details to ${REPORT_DETAILS_MAX_CHARS} characters or fewer.`);
   }
   if (subjectId === reporterId) return fail("cannot_report_self", "You cannot report yourself.");
+  // Ids come from a form. One that is not even shaped like an id belongs to
+  // nobody, and gets the same answer as a person never met.
+  if (!isId(subjectId)) return fail("no_contact", NO_CONTACT);
 
   // A named introduction can later have its fee refunded, so it must really
   // be one between these two people, not any id the form happened to send.
   if (introductionId !== null) {
+    if (!isId(introductionId)) {
+      return fail("not_your_introduction", "That introduction is not one between you and this member.");
+    }
     const named = await db
       .select({ id: introductions.id })
       .from(introductions)
@@ -259,12 +308,18 @@ async function fileReport(
     }
   }
 
-  if (!(await haveHadContact(db, reporterId, subjectId))) {
-    return fail("no_contact", "You can report only someone you have been in contact with here.");
-  }
+  if (!(await haveHadContact(db, reporterId, subjectId))) return fail("no_contact", NO_CONTACT);
 
-  const hiddenNow = options.mayHideAtOnce && AUTO_HIDE_CATEGORIES.includes(category);
-  const reportId = await db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
+    // The reported member's row is held first, as the founder's review holds
+    // it, so a hide and a review of another report never cross: neither can
+    // undo the other.
+    await tx.select({ userId: members.userId }).from(members).where(eq(members.userId, subjectId)).for("update");
+    const hiddenNow =
+      options.mayHideAtOnce &&
+      AUTO_HIDE_CATEGORIES.includes(category) &&
+      (await mayHideOnTheirWord(tx, reporterId, subjectId));
+
     const [report] = await tx
       .insert(reports)
       .values({
@@ -281,10 +336,14 @@ async function fileReport(
     // Hidden in the same step as the report is stored, so there is no moment
     // at which the complaint exists and the profile is still on show.
     if (hiddenNow) {
-      await tx.update(members).set({ hiddenPendingReview: true }).where(eq(members.userId, subjectId));
+      await tx
+        .update(members)
+        .set({ hiddenPendingReview: true, lastOutOfViewAt: now })
+        .where(eq(members.userId, subjectId));
     }
-    return report.id;
+    return { reportId: report.id, hiddenNow };
   });
+  const { reportId, hiddenNow } = outcome;
 
   await recordEvent(db, { type: "report_filed", userId: reporterId, meta: { reportId, category, hiddenNow }, now });
   return { ok: true, reportId, hiddenNow };
@@ -427,9 +486,17 @@ function isReportAction(value: string): value is ReportAction {
  *
  *   dismissed  nothing was wrong; the profile is shown again
  *   warned     the profile is shown again and the member is reminded of the rules
- *   suspended  the member is removed: nobody sees them, they see nobody, every
- *              introduction of theirs ends, and the fee of the introduction
- *              the report was about is returned
+ *   suspended  the member is removed: nobody sees them, they see nobody, and
+ *              every introduction of theirs ends
+ *
+ * Money. A warning or a suspension upholds the report, and an upheld report
+ * returns the fee of the introduction it was about, but only when the person
+ * reported is the one who introduced herself: then the one who paid is not
+ * the one at fault. A member who is reported and paid gets nothing back. A
+ * suspension also returns the fee of every other conversation it ends with
+ * someone who paid to talk to the suspended member. All of it is written in
+ * the same transaction as the decision, so a decision can never stand with
+ * its refunds missing.
  *
  * The reporter is told only that the report was looked at. What happened to
  * the other person is that person's business.
@@ -443,6 +510,7 @@ export async function resolveReport(
 ): Promise<Result<{ reportId: string; action: ReportAction; refundedInr: number }, ResolveError>> {
   if (!(await isFounder(db, founderId))) return fail("not_allowed", "Only the founder can decide on a report.");
   if (!isReportAction(action)) return fail("unknown_action", "Please choose dismiss, warn or suspend.");
+  if (!isId(reportId)) return fail("not_found", "We could not find that report.");
 
   const outcome = await db.transaction(async (tx) => {
     // The row is locked so that two decisions made at the same moment cannot both be applied.
@@ -456,46 +524,79 @@ export async function resolveReport(
       .where(eq(reports.id, reportId));
 
     let ended: { askerId: string; answererId: string }[] = [];
-    // The subject id is empty when the reported member has deleted their
-    // account. The report is still closed; there is nobody left to act on.
-    if (report.subjectId !== null) {
-      if (action === "suspended") {
-        await tx.update(members).set({ status: "suspended" }).where(eq(members.userId, report.subjectId));
-        // Ended by neither of the two people, so `endedBy` stays empty.
-        ended = await tx
-          .update(introductions)
-          .set({ status: "closed", endedAt: now, endedBy: null, endReason: "member_suspended" })
-          .where(
-            and(
-              or(eq(introductions.askerId, report.subjectId), eq(introductions.answererId, report.subjectId)),
-              inArray(introductions.status, LIVE),
-            ),
-          )
-          .returning({ askerId: introductions.askerId, answererId: introductions.answererId });
-      }
+    let refundedInr = 0;
+    const subjectId = report.subjectId;
 
-      // This review is over, so the profile need not stay hidden for it. It
-      // stays hidden only if another serious report about the same person is
-      // still waiting: closing one complaint must not undo the protection of
-      // another.
-      const stillWaiting = await tx
-        .select({ id: reports.id })
-        .from(reports)
-        .where(
-          and(
-            eq(reports.subjectId, report.subjectId),
-            ne(reports.status, "resolved"),
-            inArray(reports.category, [...AUTO_HIDE_CATEGORIES]),
-          ),
-        )
-        .limit(1);
-      await tx
-        .update(members)
-        .set({ hiddenPendingReview: stillWaiting.length > 0 })
-        .where(eq(members.userId, report.subjectId));
+    if (subjectId === null) {
+      // The reported member deleted their account before this review. There
+      // is nobody left to act on, but a suspension is noted on what their
+      // account left behind (if they had verified with an eLitmus record), so
+      // that joining again with that record is refused.
+      if (action === "suspended") {
+        await tx.update(tombstones).set({ suspendedAt: now }).where(eq(tombstones.subjectRef, report.subjectRef));
+      }
+      return { report, ended, refundedInr };
     }
 
-    return { report, ended };
+    if (action !== "dismissed" && report.introductionId !== null) {
+      const [about] = await tx
+        .select({ askerId: introductions.askerId })
+        .from(introductions)
+        .where(eq(introductions.id, report.introductionId));
+      if (about?.askerId === subjectId) {
+        refundedInr += await refundIntroductionFee(tx, report.introductionId, REFUND_REASONS.reportUpheld, now);
+      }
+    }
+
+    if (action === "suspended") {
+      // Introductions first, then the member, the same order the lapse job uses, so the two never wait on each other.
+      const live = await tx
+        .select({ id: introductions.id, askerId: introductions.askerId, answererId: introductions.answererId })
+        .from(introductions)
+        .where(
+          and(
+            or(eq(introductions.askerId, subjectId), eq(introductions.answererId, subjectId)),
+            liveIntroductionAt(now),
+          ),
+        )
+        .for("update");
+      await tx.update(members).set({ status: "suspended", lastOutOfViewAt: now }).where(eq(members.userId, subjectId));
+      for (const introduction of live) {
+        // Ended by neither of the two people, so `endedBy` stays empty.
+        await tx
+          .update(introductions)
+          .set({ status: "closed", endedAt: now, endedBy: null, endReason: "member_suspended" })
+          .where(eq(introductions.id, introduction.id));
+        if (introduction.askerId === subjectId) {
+          refundedInr += await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
+        }
+      }
+      ended = live;
+    }
+
+    // This review is over, so the profile need not stay hidden for it. It
+    // stays hidden only if another serious report about the same person is
+    // still waiting: closing one complaint must not undo the protection of
+    // another. The row is held before looking, so a serious report filed at
+    // this moment either is seen here or hides the profile after this.
+    await tx.select({ userId: members.userId }).from(members).where(eq(members.userId, subjectId)).for("update");
+    const stillWaiting = await tx
+      .select({ id: reports.id })
+      .from(reports)
+      .where(
+        and(
+          eq(reports.subjectId, subjectId),
+          ne(reports.status, "resolved"),
+          inArray(reports.category, [...AUTO_HIDE_CATEGORIES]),
+        ),
+      )
+      .limit(1);
+    await tx
+      .update(members)
+      .set({ hiddenPendingReview: stillWaiting.length > 0 })
+      .where(eq(members.userId, subjectId));
+
+    return { report, ended, refundedInr };
   });
 
   if ("error" in outcome) {
@@ -503,12 +604,7 @@ export async function resolveReport(
       ? fail("not_found", "We could not find that report.")
       : fail("already_resolved", "That report has already been decided.");
   }
-  const { report, ended } = outcome;
-
-  let refundedInr = 0;
-  if (action === "suspended" && report.introductionId !== null) {
-    refundedInr = await refundIntroductionFee(db, report.introductionId, "The introduction was ended after a review.", now);
-  }
+  const { report, ended, refundedInr } = outcome;
 
   if (report.subjectId !== null) {
     if (action === "warned") {

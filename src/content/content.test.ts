@@ -15,9 +15,12 @@ import {
   FAIR_DRAW_HOURS,
   FAIR_DRAW_LOOKBACK_DAYS,
   FOLLOWUP_REPLY_HOURS,
+  FORMER_TAKEDOWN_HOURS,
   GRIEVANCE_DAYS,
+  INCIDENT_REPORT_HOURS,
   INTRODUCTION_FEE_INR,
   KEEP_DAYS,
+  LOG_RETENTION_DAYS,
   MAX_INTRODUCTIONS_PER_QUESTION,
   MIN_AGE,
   NO_RESPONSE_LOCKOUT_DAYS,
@@ -29,6 +32,7 @@ import {
   SAFETY_CARD_AFTER_MESSAGES,
   TAG_SUPPRESSION_MIN,
   TAKEDOWN_HOURS,
+  TAKEDOWN_ORDER_HOURS,
   UNREAD_RETURN_DAYS,
   WAIVERS_PER_YEAR,
   WEEK_DAYS,
@@ -41,7 +45,7 @@ import { GRIEVANCE_DOC } from "./docs/grievance";
 import { PRIVACY_DOC } from "./docs/privacy";
 import { SAFETY_DOC } from "./docs/safety";
 import { TERMS_DOC } from "./docs/terms";
-import { DOCS_UPDATED, OPERATOR, STATUTORY, type Doc } from "./docs/types";
+import { DOCS_UPDATED, OPERATOR, type Doc } from "./docs/types";
 
 const DOCS: Doc[] = [PRIVACY_DOC, TERMS_DOC, COMMUNITY_RULES_DOC, GRIEVANCE_DOC, SAFETY_DOC, ELITMUS_DATA_DOC];
 
@@ -168,31 +172,32 @@ const RULES_STATED: { doc: Doc; about: RegExp; says: string }[] = [
   { doc: TERMS_DOC, about: /no questions asked/, says: `${WAIVERS_PER_YEAR} waiver` },
   { doc: TERMS_DOC, about: /sends no message/, says: `${REFUND_IF_SILENT_DAYS} days` },
   { doc: TERMS_DOC, about: /asker withdraws within/, says: `${REFUND_IF_WITHDRAWN_HOURS} hours` },
+  { doc: TERMS_DOC, about: /without having written to you since your yes/, says: "however long after it" },
   { doc: TERMS_DOC, about: /say yes or step back/, says: `${RESPONSE_WINDOW_HOURS} hours` },
   { doc: TERMS_DOC, about: /lapse without a word/, says: `${NO_RESPONSE_LOCKOUT_DAYS} days` },
   { doc: TERMS_DOC, about: /sends a follow-up/, says: `${FOLLOWUP_REPLY_HOURS} hours` },
   { doc: TERMS_DOC, about: /has not decided on your answer/, says: `${UNREAD_RETURN_DAYS} days` },
 
-  { doc: PRIVACY_DOC, about: /if they keep it/, says: `${KEEP_DAYS} days` },
+  { doc: PRIVACY_DOC, about: /whether they keep it or pass/, says: `${KEEP_DAYS} days` },
   { doc: PRIVACY_DOC, about: /The age is a band/, says: `${AGE_BAND_YEARS} years wide` },
   { doc: PRIVACY_DOC, about: /only as totals/, says: `${TAG_SUPPRESSION_MIN} different readers` },
   { doc: PRIVACY_DOC, about: /check that you are/, says: `${MIN_AGE} or older` },
-  { doc: PRIVACY_DOC, about: /system logs to be kept/, says: `${STATUTORY.logRetentionDays} days` },
-  { doc: PRIVACY_DOC, about: /data breach/, says: `${STATUTORY.incidentReportHours} hours` },
+  { doc: PRIVACY_DOC, about: /system logs to be kept/, says: `${LOG_RETENTION_DAYS} days` },
+  { doc: PRIVACY_DOC, about: /data breach/, says: `${INCIDENT_REPORT_HOURS} hours` },
 
   { doc: GRIEVANCE_DOC, about: /is acted on within/, says: `${TAKEDOWN_HOURS} hours` },
   { doc: GRIEVANCE_DOC, about: /every complaint is closed/, says: `${GRIEVANCE_DAYS} days` },
   { doc: GRIEVANCE_DOC, about: /^Within .* action on a complaint/, says: `Within ${TAKEDOWN_HOURS} hours` },
   { doc: GRIEVANCE_DOC, about: /every other complaint/, says: `Within ${GRIEVANCE_DAYS} days` },
-  { doc: GRIEVANCE_DOC, about: /takedown order/, says: `Within ${STATUTORY.takedownOrderHours} hours` },
-  { doc: GRIEVANCE_DOC, about: /out of date|still see/, says: `${STATUTORY.formerTakedownHours} hours` },
+  { doc: GRIEVANCE_DOC, about: /takedown order/, says: `Within ${TAKEDOWN_ORDER_HOURS} hours` },
+  { doc: GRIEVANCE_DOC, about: /out of date|still see/, says: `${FORMER_TAKEDOWN_HOURS} hours` },
 
   { doc: SAFETY_DOC, about: /"meeting safely" card/, says: `${SAFETY_CARD_AFTER_MESSAGES} messages` },
   { doc: SAFETY_DOC, about: /is acted on within/, says: `${TAKEDOWN_HOURS} hours` },
   { doc: SAFETY_DOC, about: /Every complaint is closed/, says: `${GRIEVANCE_DAYS} days` },
   { doc: SAFETY_DOC, about: /it lapses/, says: `${RESPONSE_WINDOW_HOURS} hours` },
   { doc: SAFETY_DOC, about: /it lapses/, says: `${NO_RESPONSE_LOCKOUT_DAYS} days` },
-  { doc: SAFETY_DOC, about: /takedown order/, says: `${STATUTORY.takedownOrderHours} hours` },
+  { doc: SAFETY_DOC, about: /takedown order/, says: `${TAKEDOWN_ORDER_HOURS} hours` },
 
   { doc: COMMUNITY_RULES_DOC, about: /An answer is/, says: `${ANSWER_MIN_CHARS} to ${ANSWER_MAX_CHARS} characters` },
   { doc: COMMUNITY_RULES_DOC, about: /respond within/, says: `${RESPONSE_WINDOW_HOURS} hours` },
@@ -208,9 +213,9 @@ const HOURS_ALLOWED = [
   REFUND_IF_WITHDRAWN_HOURS,
   DEMO_STEP_HOURS,
   TAKEDOWN_HOURS,
-  STATUTORY.incidentReportHours,
-  STATUTORY.takedownOrderHours,
-  STATUTORY.formerTakedownHours,
+  INCIDENT_REPORT_HOURS,
+  TAKEDOWN_ORDER_HOURS,
+  FORMER_TAKEDOWN_HOURS,
 ];
 
 const DAYS_ALLOWED = [
@@ -222,7 +227,7 @@ const DAYS_ALLOWED = [
   NO_RESPONSE_LOCKOUT_DAYS,
   REFUND_IF_SILENT_DAYS,
   GRIEVANCE_DAYS,
-  STATUTORY.logRetentionDays,
+  LOG_RETENTION_DAYS,
 ];
 
 /**
@@ -291,6 +296,7 @@ const REQUIRED_DECISIONS = [
   "roles-by-ratio",
   "equal-allowance",
   "staged-reveal",
+  "seen-by-honest",
   "price-at-his-yes",
   "nothing-else-for-sale",
   "follow-up-and-paste",
@@ -305,9 +311,9 @@ const REQUIRED_DECISIONS = [
 ];
 
 describe("the decisions", () => {
-  it("number between 14 and 18, each with its own id", () => {
+  it("number between 14 and 19, each with its own id", () => {
     expect(DECISIONS.length).toBeGreaterThanOrEqual(14);
-    expect(DECISIONS.length).toBeLessThanOrEqual(18);
+    expect(DECISIONS.length).toBeLessThanOrEqual(19);
     const ids = DECISIONS.map((decision) => decision.id);
     expect(new Set(ids).size).toBe(ids.length);
     for (const id of ids) expect(id).toMatch(/^[a-z][a-z-]*$/);

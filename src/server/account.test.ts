@@ -29,6 +29,7 @@ import { createTestDb } from "../../test/test-db";
 import { deleteMyAccount, exportMyData } from "./account";
 import { listNotices, markNoticesRead, unreadNoticeCount } from "./inbox";
 import { notify } from "./notices";
+import { REFUND_REASONS } from "./refunds";
 import { blockMember, reportMember, subjectRefFor } from "./safety";
 
 /**
@@ -168,22 +169,24 @@ describe("exporting my data", () => {
     const { db, rohit } = await rohitsHistory();
     const data = await exportMyData(db, rohit.id, NOW);
 
+    // She blocked him within a day of his paid yes, so the fee went back, in words that do not say why it ended.
     expect(data?.orders).toEqual([
       {
         amountInr: INTRODUCTION_FEE_INR,
-        status: "paid",
+        status: "refunded",
         method: "test",
         createdAt: addDays(NOW, -1),
-        refundedAt: null,
-        refundReason: null,
+        refundedAt: addHours(NOW, -1),
+        refundReason: REFUND_REASONS.endedSoon,
       },
     ]);
     expect(data?.reportsFiled).toEqual([
       { category: "attached", details: "She mentioned a husband.", status: "open", createdAt: addHours(NOW, -2), resolvedAt: null },
     ]);
-    // The one notice he has is the neutral one sent when the introduction ended.
-    expect(data?.notices).toHaveLength(1);
-    expect(data?.notices[0]).toMatchObject({ subject: "An introduction has ended", link: "/introductions", readAt: null });
+    // The refund, and the neutral notice sent when the introduction ended. Neither says that he was blocked.
+    expect(data?.notices.map((notice) => notice.subject)).toEqual([`Rs ${INTRODUCTION_FEE_INR} refunded`, "An introduction has ended"]);
+    expect(data?.notices[1]).toMatchObject({ link: "/introductions", readAt: null });
+    expect(JSON.stringify(data?.notices).toLowerCase()).not.toContain("block");
   });
 
   it("leaves out everything that is not his to know", async () => {
@@ -330,10 +333,10 @@ describe("deleting my account", () => {
     const [byHim] = await db.select().from(reports).where(eq(reports.category, "attached"));
     expect(byHim).toMatchObject({ reporterId: null, subjectId: ananya.id });
 
-    // His order survives for the accounts, linked to nobody.
+    // His order survives for the accounts, linked to nobody. (It was refunded when she blocked him within a day of his yes.)
     const kept = await db.select().from(orders);
     expect(kept).toHaveLength(1);
-    expect(kept[0]).toMatchObject({ userId: null, introductionId: null, amountInr: INTRODUCTION_FEE_INR, status: "paid" });
+    expect(kept[0]).toMatchObject({ userId: null, introductionId: null, amountInr: INTRODUCTION_FEE_INR, status: "refunded" });
 
     // The other person keeps her account and her own question.
     expect(await db.select().from(members).where(eq(members.userId, ananya.id))).toHaveLength(1);

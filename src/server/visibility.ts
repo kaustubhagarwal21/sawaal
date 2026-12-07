@@ -1,12 +1,15 @@
 import "server-only";
 
-import { and, desc, eq, gte, inArray, or } from "drizzle-orm";
+import { and, desc, eq, gte, or } from "drizzle-orm";
 
 import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import type { Decision, IntroductionStatus } from "@/config/options";
 import type { Db } from "@/db";
 import { answers, blocks, introductions, members, profileViews, questions, users } from "@/db/schema";
+import { isId } from "@/lib/ids";
 import { addDays } from "@/lib/time";
+
+import { introductionStatusAt, liveIntroductionAt } from "./lapses";
 
 /**
  * THE RULE THIS PRODUCT RESTS ON.
@@ -34,7 +37,21 @@ export type ProfileAccess = "none" | "intro" | "full" | "self";
 
 const LIVE: IntroductionStatus[] = ["offered", "open"];
 
-type AnswerState = { decision: Decision | null; decidedAt: Date | null; slotReturnedAt: Date | null };
+type AnswerState = { decision: Decision | null; decidedAt: Date | null; slotReturnedAt: Date | null; createdAt: Date };
+
+/**
+ * Has an answer gone back to its writer unread? Once it has waited
+ * `UNREAD_RETURN_DAYS` with no decision it has, whether or not the job that
+ * writes `slotReturnedAt` (returnUnreadSlots) has run yet: what anyone sees
+ * must not depend on when that job last ran.
+ */
+export function wentBackUnread(
+  answer: { decision: Decision | null; slotReturnedAt: Date | null; createdAt: Date },
+  now: Date,
+): boolean {
+  if (answer.slotReturnedAt !== null) return true;
+  return answer.decision === null && addDays(answer.createdAt, UNREAD_RETURN_DAYS) <= now;
+}
 
 /**
  * Does an answer still let the asker read its writer's profile?
@@ -48,7 +65,7 @@ type AnswerState = { decision: Decision | null; decidedAt: Date | null; slotRetu
  */
 export function answerOpensProfile(answer: AnswerState, introductionStatus: IntroductionStatus | null, now: Date): boolean {
   if (introductionStatus !== null) return LIVE.includes(introductionStatus);
-  if (answer.decision === null) return answer.slotReturnedAt === null;
+  if (answer.decision === null) return !wentBackUnread(answer, now);
   return answer.decidedAt !== null && addDays(answer.decidedAt, KEEP_DAYS) > now;
 }
 
@@ -96,6 +113,8 @@ async function isShowable(db: Db, userId: string): Promise<boolean> {
 
 /** How much of `subjectId`'s profile `viewerId` may see right now. */
 export async function profileAccess(db: Db, viewerId: string, subjectId: string, now: Date): Promise<ProfileAccess> {
+  // The subject's id comes from a page address or a photo link that anyone can type.
+  if (!isId(viewerId) || !isId(subjectId)) return "none";
   if (viewerId === subjectId) return "self";
   if (await isBlockedEitherWay(db, viewerId, subjectId)) return "none";
   // A suspended or paused viewer sees nobody; a suspended, paused or hidden subject is seen by nobody.
@@ -109,7 +128,8 @@ export async function profileAccess(db: Db, viewerId: string, subjectId: string,
       and(
         eq(introductions.askerId, subjectId),
         eq(introductions.answererId, viewerId),
-        inArray(introductions.status, LIVE),
+        // An offer whose time ran out shows her to him no longer, written down or not.
+        liveIntroductionAt(now),
       ),
     );
   if (introduced.some((row) => row.status === "open")) return "full";
@@ -120,7 +140,8 @@ export async function profileAccess(db: Db, viewerId: string, subjectId: string,
       decision: answers.decision,
       decidedAt: answers.decidedAt,
       slotReturnedAt: answers.slotReturnedAt,
-      introductionStatus: introductions.status,
+      createdAt: answers.createdAt,
+      introductionStatus: introductionStatusAt(now),
     })
     .from(answers)
     .innerJoin(questions, eq(answers.questionId, questions.id))
@@ -137,7 +158,7 @@ export async function canViewProfile(db: Db, viewerId: string, subjectId: string
 
 /** Notes that a profile was opened. Shown to its owner in their "Seen by" list. */
 export async function recordProfileView(db: Db, viewerId: string, subjectId: string, now: Date): Promise<void> {
-  if (viewerId === subjectId) return;
+  if (viewerId === subjectId || !isId(viewerId) || !isId(subjectId)) return;
   await db.insert(profileViews).values({ viewerId, subjectId, at: now });
 }
 
@@ -198,7 +219,7 @@ async function lastOpenedSince(db: Db, viewerId: string, subjectId: string, sinc
  * on her first screen: "Seen by 0 people".
  */
 export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<SeenByEntry[]> {
-  if (!(await isShowable(db, userId))) return [];
+  if (!isId(userId) || !(await isShowable(db, userId))) return [];
   const entries: Candidate[] = [];
 
   // People whose questions I answered.
@@ -213,7 +234,7 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
       askerId: questions.askerId,
       askerName: users.displayName,
       introductionId: introductions.id,
-      introductionStatus: introductions.status,
+      introductionStatus: introductionStatusAt(now),
     })
     .from(answers)
     .innerJoin(questions, eq(answers.questionId, questions.id))
@@ -254,7 +275,7 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
     .from(introductions)
     .innerJoin(users, eq(users.id, introductions.answererId))
     .innerJoin(questions, eq(questions.id, introductions.questionId))
-    .where(and(eq(introductions.askerId, userId), inArray(introductions.status, LIVE)));
+    .where(and(eq(introductions.askerId, userId), liveIntroductionAt(now)));
 
   for (const row of myIntroductions) {
     entries.push({

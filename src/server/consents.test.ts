@@ -211,6 +211,26 @@ describe("withdrawing a consent", () => {
     expect(await statusOf(db, ananya.id)).toBe("active");
   });
 
+  it("removes the imported college, and the two choices that used it, when that consent is withdrawn", async () => {
+    const db = await testDb();
+    const rohit = await makeAnswerer(db, { college: "BMS College of Engineering", showCollege: true, hideFromCollege: true });
+
+    expect(await withdrawConsent(db, rohit.id, "import:college", addDays(NOW, 1))).toEqual({ paused: false });
+
+    const [row] = await db.select().from(members).where(eq(members.userId, rohit.id));
+    expect(row).toMatchObject({ college: null, showCollege: false, hideFromCollege: false, status: "active" });
+  });
+
+  it("dates a pause it causes, as any pause is dated", async () => {
+    const db = await testDb();
+    const ananya = await makeAsker(db);
+    const when = addDays(NOW, 1);
+
+    await withdrawConsent(db, ananya.id, "declare:single", when);
+    const [row] = await db.select().from(members).where(eq(members.userId, ananya.id));
+    expect(row.lastOutOfViewAt).toEqual(when);
+  });
+
   it("pauses an eLitmus-verified member who withdraws an import, but not an invited member who never imported", async () => {
     const db = await testDb();
     const verified = await makeAnswerer(db, { verification: "elitmus" });

@@ -155,13 +155,18 @@ function TagsSheet({ tags }: { tags: TagLine[] | null }) {
       {tags === null ? (
         <p className="mt-2">
           Nothing shows here until {TAG_SUPPRESSION_MIN} different readers have tagged your answers. With fewer, you
-          could work out which reader said what, so their tags stay private until then.
+          could work out which reader said what, so their tags stay private until then. After that they are added{" "}
+          {TAG_SUPPRESSION_MIN} readers at a time, for the same reason.
         </p>
       ) : tags.length === 0 ? (
         <p className="mt-2">No tags yet.</p>
       ) : (
         <>
-          <p className="pencil mt-1">A reader can mark an answer with one-tap tags. These are added up across all of them.</p>
+          <p className="pencil mt-1">
+            A reader can mark an answer with one-tap tags. These are added up {TAG_SUPPRESSION_MIN} readers at a time:
+            the newest tags appear only once {TAG_SUPPRESSION_MIN} different readers have tagged since the last ones
+            did, so that no one reader&apos;s tags can be picked out.
+          </p>
           <ul className="mt-3 space-y-1">
             {tags.map((tag) => (
               <li key={tag.tag}>

@@ -30,8 +30,9 @@ import { blockedWith, eligibleAnswerers, filtersOf, findQuestion, isAcceptingAns
 import { findMember, isActive, type MemberRow } from "./facts";
 import { recordEvent } from "./notices";
 import { admitWaiting } from "./places";
+import { firstNameOf } from "./profiles";
 import { fail, type Result } from "./result";
-import { profileAccess } from "./visibility";
+import { profileAccess, wentBackUnread } from "./visibility";
 
 /**
  * Asking: the scarce side's half of the product.
@@ -70,7 +71,12 @@ async function countedQuestions(db: Db, askerId: string, now: Date): Promise<Cou
   if (mine.length === 0) return [];
 
   const theirAnswers = await db
-    .select({ questionId: answers.questionId, decision: answers.decision, slotReturnedAt: answers.slotReturnedAt })
+    .select({
+      questionId: answers.questionId,
+      decision: answers.decision,
+      slotReturnedAt: answers.slotReturnedAt,
+      createdAt: answers.createdAt,
+    })
     .from(answers)
     .where(
       inArray(
@@ -84,7 +90,7 @@ async function countedQuestions(db: Db, askerId: string, now: Date): Promise<Cou
     return {
       question,
       answersCount: forThis.length,
-      undecidedCount: forThis.filter((answer) => answer.decision === null && answer.slotReturnedAt === null).length,
+      undecidedCount: forThis.filter((answer) => answer.decision === null && !wentBackUnread(answer, now)).length,
       acceptingAnswers: isAcceptingAnswers(question, forThis.length, now),
     };
   });
@@ -353,7 +359,8 @@ export type QuestionForAsker = {
 
 /**
  * Her question and its answers, for the screen on which she reads and
- * decides. Null unless the question is hers.
+ * decides. Null unless the question is hers, and null while she is
+ * suspended: what people wrote to her is not shown to someone suspended.
  *
  * The answers come in a shuffled order that is the same every time she looks
  * but has nothing to do with who wrote first: people are less likely to pick
@@ -367,16 +374,19 @@ export async function getQuestionForAsker(
 ): Promise<QuestionForAsker | null> {
   const question = await findQuestion(db, questionId);
   if (!question || question.askerId !== askerId) return null;
+  const asker = await findMember(db, askerId);
+  if (asker === null || asker.status === "suspended") return null;
 
   const rows = await db
     .select({
       id: answers.id,
       answererId: answers.answererId,
-      firstName: users.displayName,
+      displayName: users.displayName,
       birthYear: members.birthYear,
       verification: members.verification,
       text: answers.text,
       pasted: answers.pasted,
+      createdAt: answers.createdAt,
       readAt: answers.readAt,
       decision: answers.decision,
       decidedAt: answers.decidedAt,
@@ -408,7 +418,8 @@ export async function getQuestionForAsker(
     forHer.push({
       answerId: row.id,
       answererId: row.answererId,
-      firstName: profileOpen ? row.firstName : null,
+      // A first name only, as on his profile, whatever the account holds.
+      firstName: profileOpen ? firstNameOf(row.displayName) : null,
       age: profileOpen ? ageFrom(row.birthYear, now) : null,
       verified: profileOpen ? row.verification !== "none" : null,
       profileOpen,
@@ -417,7 +428,8 @@ export async function getQuestionForAsker(
       readAt: row.readAt,
       decision: row.decision,
       decidedAt: row.decidedAt,
-      timedOut: row.slotReturnedAt !== null,
+      // As soon as its days are up, not only once the job has written it down.
+      timedOut: wentBackUnread(row, now),
       tags: row.tags,
       followup:
         row.followupText !== null && row.followupAskedAt !== null

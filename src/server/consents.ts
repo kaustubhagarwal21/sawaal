@@ -186,6 +186,13 @@ export async function missingRequiredConsents(
  * pauses the profile at once: a paused member is shown to nobody. The two
  * writes happen together or not at all, so there is never a moment when the
  * consent is gone and the profile is still live.
+ *
+ * The college is the one import that is optional, so withdrawing it pauses
+ * nothing; instead the college itself is removed, with the two choices that
+ * used it. A withdrawn consent that left the data in place, still shown and
+ * still used to keep classmates apart, would withdraw nothing. (The required
+ * imports stay stored while the profile is paused, unused and shown to
+ * nobody, until the consent is given again or the account is deleted.)
  */
 export async function withdrawConsent(
   db: Db,
@@ -195,6 +202,12 @@ export async function withdrawConsent(
 ): Promise<{ paused: boolean }> {
   return db.transaction(async (tx) => {
     await recordConsent(tx, userId, item, false, now);
+    if (item === "import:college") {
+      await tx
+        .update(members)
+        .set({ college: null, showCollege: false, hideFromCollege: false })
+        .where(eq(members.userId, userId));
+    }
 
     const rows = await tx
       .select({ status: members.status, verification: members.verification })
@@ -205,8 +218,14 @@ export async function withdrawConsent(
     if (!member || member.status !== "active") return { paused: false };
     if (!requiredItemsFor(member.verification).includes(item)) return { paused: false };
 
-    await tx.update(members).set({ status: "paused" }).where(eq(members.userId, userId));
-    return { paused: true };
+    // Dated as any pause is (see pauseMembership), and only an active profile
+    // is paused: a suspension is never turned into a pause.
+    const paused = await tx
+      .update(members)
+      .set({ status: "paused", lastOutOfViewAt: now })
+      .where(and(eq(members.userId, userId), eq(members.status, "active")))
+      .returning({ userId: members.userId });
+    return { paused: paused.length > 0 };
   });
 }
 

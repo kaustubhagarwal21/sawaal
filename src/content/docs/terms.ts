@@ -113,18 +113,20 @@ export const TERMS_DOC: Doc = {
       ],
       bullets: [
         `The asker sends no message within ${REFUND_IF_SILENT_DAYS} days of your yes. This refund is automatic.`,
-        `The asker withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
-        "A report about that introduction is upheld.",
+        "The asker ends the introduction, by withdrawing, closing or blocking, without having written to you since your yes, however long after it.",
+        `The asker withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, or closes or blocks within that time, whatever was said.`,
+        "The asker deletes their account, or is removed by the service, while the two of you are talking.",
+        "A report you made about the asker in that introduction is upheld.",
       ],
     },
     {
       heading: "The clocks, and who they run on",
       paragraphs: [
-        "The person asking is never hurried. Nothing is taken from them for being slow. The clocks below run on the person answering, or simply tidy up.",
+        "The person asking is never hurried. Nothing is taken from them for being slow. The clocks below either run on the person answering or tidy up after a question.",
       ],
       bullets: [
         `After someone introduces themselves to you, you have ${RESPONSE_WINDOW_HOURS} hours to say yes or step back, and you must respond before writing another answer.`,
-        `If you let an introduction lapse without a word, your view of that person ends and you cannot write answers for ${NO_RESPONSE_LOCKOUT_DAYS} days.`,
+        `If you let an introduction lapse without a word, your view of that person ends and you cannot write answers for ${NO_RESPONSE_LOCKOUT_DAYS} days, counted from the end of the time you had. If the person could not be seen for part of that time (their profile was paused or hidden), there is no lockout.`,
         `If the asker sends a follow-up on an answer they kept, you have ${FOLLOWUP_REPLY_HOURS} hours to reply. Replying uses none of your allowance.`,
         `If the asker has not decided on your answer after ${UNREAD_RETURN_DAYS} days, the answer is closed and that turn is returned to you.`,
       ],
@@ -141,6 +143,7 @@ export const TERMS_DOC: Doc = {
         "A report of an intimate image, or of a fake or impersonating profile, hides the reported profile at once, before any person has reviewed it. The grievance page explains why.",
         "After review a report can be dismissed, or lead to a warning or a suspension. A suspended member sees nobody and is seen by nobody.",
         "You can delete your account at any time from your Account page. The privacy page lists what is removed and the little that survives.",
+        "Deleting an account is not a way round a suspension, a block or a used free introduction: if you join again with the same eLitmus record, they carry over, and after a suspension joining again is refused.",
       ],
     },
     {

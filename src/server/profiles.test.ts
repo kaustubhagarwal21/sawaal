@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import { KEEP_DAYS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
-import { answers, blocks, memberPhotos, profileViews, users } from "@/db/schema";
+import { answers, blocks, memberPhotos, members, profileViews, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
@@ -287,5 +287,20 @@ describe("recording that a profile was opened", () => {
     await getProfileFor(db, rohit.id, ananya.id, NOW, { recordView: true });
 
     expect(await db.select().from(profileViews)).toEqual([]);
+  });
+});
+
+describe("verified before reading", () => {
+  it("shows no profile and no photo to a reader whose identity has not been checked, even where the rule would allow it", async () => {
+    const { db, ananya, rohit } = await askedAndAnswered();
+    expect(await getProfileFor(db, ananya.id, rohit.id, NOW)).not.toBeNull();
+
+    await db.update(members).set({ verification: "none", verifiedAt: null }).where(eq(members.userId, ananya.id));
+
+    expect(await getProfileFor(db, ananya.id, rohit.id, NOW, { recordView: true })).toBeNull();
+    expect(await getPhotoFor(db, ananya.id, rohit.id, NOW)).toBeNull();
+    expect(await db.select().from(profileViews)).toEqual([]);
+    // Her own profile is still hers to read.
+    expect((await getProfileFor(db, ananya.id, ananya.id, NOW))?.access).toBe("self");
   });
 });

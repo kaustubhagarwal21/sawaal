@@ -6,10 +6,16 @@ import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
-import { getBoard, median, periodStats } from "./board";
+import { countedUpTo, getBoard, median, periodStats } from "./board";
 
 const hoursAgo = (hours: number) => addHours(NOW, -hours);
 const daysAgo = (days: number) => addDays(NOW, -days);
+
+/**
+ * NOW is 17:30 in India, so the last whole day ended 17.5 hours before it:
+ * what people did after that shows on the Board only tomorrow.
+ */
+const TODAY_BEGAN = addHours(NOW, -17.5);
 
 /**
  * A city small enough to count on your fingers.
@@ -47,7 +53,7 @@ async function smallCity() {
     createdAt: hoursAgo(40),
     respondedAt: hoursAgo(30),
     feeBasis: "first_free",
-    metAskerAt: hoursAgo(2),
+    metAskerAt: hoursAgo(20),
   });
   await makeIntroduction(db, imranOne, ananya.id, {
     status: "declined",
@@ -156,13 +162,13 @@ describe("a city's figures for a period", () => {
   it("counts a meeting when either of the two says so", async () => {
     const { db, ananya, one } = await smallCity();
     const dev = await makeAnswerer(db);
-    const answer = await makeAnswer(db, one.id, dev.id, { createdAt: hoursAgo(10), readAt: hoursAgo(9) });
+    const answer = await makeAnswer(db, one.id, dev.id, { createdAt: hoursAgo(30), readAt: hoursAgo(29) });
     await makeIntroduction(db, answer, ananya.id, {
       status: "open",
-      createdAt: hoursAgo(8),
-      respondedAt: hoursAgo(7),
+      createdAt: hoursAgo(28),
+      respondedAt: hoursAgo(27),
       feeBasis: "waiver",
-      metAnswererAt: hoursAgo(1),
+      metAnswererAt: hoursAgo(24),
     });
 
     expect((await periodStats(db, "bengaluru", 7, NOW)).firstMeetings).toBe(2);
@@ -271,5 +277,75 @@ describe("the Board", () => {
     const text = JSON.stringify(await getBoard(db, "bengaluru", NOW));
 
     for (const secret of [ananya.id, rohit.id, "Ananya", "Rohit"]) expect(text).not.toContain(secret);
+  });
+});
+
+describe("what can be learnt by watching the Board", () => {
+  it("counts what people did up to the end of the last whole day in India, and questions up to now", async () => {
+    const { db } = await smallCity();
+    expect(countedUpTo(NOW)).toEqual(TODAY_BEGAN);
+    const before = await periodStats(db, "bengaluru", 7, NOW);
+
+    // Today a question is posted, eight answers come in, and she passes all eight in one tap.
+    const today = await makeQuestion(db, (await makeAsker(db)).id, { openedAt: hoursAgo(10) });
+    for (let index = 0; index < 8; index += 1) {
+      const writer = await makeAnswerer(db);
+      await makeAnswer(db, today.id, writer.id, {
+        createdAt: hoursAgo(9),
+        readAt: hoursAgo(2),
+        decision: "pass",
+        decidedAt: hoursAgo(2),
+      });
+    }
+
+    // The question shows at once; nothing about the answers does, so the batch cannot be seen as a batch.
+    expect(await periodStats(db, "bengaluru", 7, NOW)).toEqual({ ...before, questions: before.questions + 1 });
+
+    // The next morning they arrive with the rest of the day's.
+    const nextMorning = addHours(TODAY_BEGAN, 25);
+    expect(await periodStats(db, "bengaluru", 7, nextMorning)).toMatchObject({
+      answers: before.answers + 8,
+      answersRead: before.answersRead + 8,
+    });
+  });
+
+  it("shows a fee, and a refund, the next morning and not the moment they happen", async () => {
+    const { db, rohit } = await smallCity();
+    const before = (await getBoard(db, "bengaluru", NOW)).money;
+
+    await db.insert(orders).values([
+      { userId: rohit.id, amountInr: INTRODUCTION_FEE_INR, createdAt: hoursAgo(3) },
+      {
+        userId: rohit.id,
+        amountInr: INTRODUCTION_FEE_INR,
+        status: "refunded",
+        createdAt: daysAgo(2),
+        refundedAt: hoursAgo(1),
+        refundReason: "She did not reply.",
+      },
+    ]);
+
+    // The refunded fee was paid two days ago, so it shows as paid; its refund, made today, does not show yet.
+    const now = (await getBoard(db, "bengaluru", NOW)).money;
+    expect(now).toEqual({ ...before, paidInr: before.paidInr + INTRODUCTION_FEE_INR, keptInr: before.keptInr + INTRODUCTION_FEE_INR });
+
+    const nextMorning = (await getBoard(db, "bengaluru", addHours(TODAY_BEGAN, 25))).money;
+    expect(nextMorning).toMatchObject({
+      paidInr: before.paidInr + 2 * INTRODUCTION_FEE_INR,
+      refundedInr: before.refundedInr + INTRODUCTION_FEE_INR,
+    });
+  });
+
+  it("works the ratio out from rough counts, so that one more asker does not move it", async () => {
+    const db = await createTestDb();
+    for (let index = 0; index < 20; index += 1) await makeAsker(db);
+    for (let index = 0; index < 60; index += 1) await makeAnswerer(db);
+    expect((await getBoard(db, "bengaluru", NOW)).answerersPerAsker).toBe(3);
+
+    // Exactly, 60 for 21 would be 2.9.
+    await makeAsker(db);
+    const board = await getBoard(db, "bengaluru", NOW);
+    expect(board.answerersPerAsker).toBe(3);
+    expect(board.numbers.askers).toBe(21);
   });
 });

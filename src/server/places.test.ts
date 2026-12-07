@@ -1,6 +1,10 @@
+import type { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it } from "vitest";
 
+import type { Db } from "@/db";
+import * as schema from "@/db/schema";
 import { answers, members } from "@/db/schema";
 import { addDays } from "@/lib/time";
 
@@ -84,6 +88,33 @@ describe("waiting for a place", () => {
     expect(await admitWaiting(db, "bengaluru", NOW)).toEqual([next.id]);
     expect(await waitingPosition(db, later.id)).toBe(1);
     expect(await waitingPosition(db, ananya.id)).toBeNull(); // askers never wait
+  });
+
+  it("takes the city's lock before counting its places, so two runs at once fill each place only once", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await makeQuestion(db, ananya.id); // room for 8
+    for (let index = 0; index < 6; index += 1) await makeAnswerer(db);
+    for (let index = 0; index < 5; index += 1) await makeAnswerer(db, { admittedAt: null, createdAt: addDays(NOW, -index - 1) });
+
+    // The same database, with every statement noted in the order it is sent.
+    const sent: string[] = [];
+    const watched = drizzle((db as unknown as { $client: PGlite }).$client, {
+      schema,
+      logger: { logQuery: (query) => sent.push(query) },
+    }) as unknown as Db;
+
+    const [first, second] = await Promise.all([
+      admitWaiting(watched, "bengaluru", NOW),
+      admitWaiting(watched, "bengaluru", NOW),
+    ]);
+
+    const locks = sent.findIndex((query) => /pg_advisory_xact_lock/i.test(query));
+    const counts = sent.findIndex((query) => /select count/i.test(query));
+    expect(locks).toBeGreaterThanOrEqual(0);
+    expect(counts).toBeGreaterThan(locks);
+    expect(first.length + second.length).toBe(2);
+    expect((await cityNumbers(db, "bengaluru", NOW)).admittedAnswerers).toBe(8);
   });
 });
 

@@ -20,10 +20,11 @@ import { checkAnswerText, findContactDetails, tidy } from "@/lib/text-checks";
 import { addDays, addHours } from "@/lib/time";
 
 import { findQuestion, isId, whyCannotAnswer, type CannotAnswer } from "./eligibility";
+import { findMember } from "./facts";
 import { CANNOT_MEET_MESSAGE } from "./introductions";
 import { notify, recordEvent } from "./notices";
 import { fail, type Result } from "./result";
-import { isBlockedEitherWay, profileAccess } from "./visibility";
+import { isBlockedEitherWay, profileAccess, wentBackUnread } from "./visibility";
 
 /**
  * Answers: writing one, and what the asker then does with it.
@@ -164,6 +165,21 @@ async function holdAnswerToMyQuestion(tx: Db, askerId: string, answerId: string)
 
 const NOT_YOURS = "That is not an answer to one of your questions.";
 
+const SUSPENDED = "Your account is suspended, so this cannot be done at the moment.";
+
+/**
+ * A suspended member's acts are stopped until the suspension is lifted: they
+ * would reach someone who is meant to be safe from them. Pausing stops
+ * nothing a member does with their own question or answers, because it is a
+ * choice not to be seen, not a sanction.
+ */
+async function isSuspended(db: Db, memberId: string): Promise<boolean> {
+  const member = await findMember(db, memberId);
+  return member === null || member.status === "suspended";
+}
+
+const NOT_READ_IN_TIME = "This answer was not read in time and has gone back to its writer.";
+
 /** Returns the tags if every one is from the fixed list, otherwise null. */
 function knownTags(tags: readonly string[]): AnswerTag[] | null {
   if (tags.some((tag) => !(ANSWER_TAGS as readonly string[]).includes(tag))) return null;
@@ -247,11 +263,15 @@ export async function decideAnswer(
   input: { decision: "keep" | "pass"; tags?: readonly string[] },
   now: Date,
 ): Promise<
-  Result<object, "not_yours" | "bad_decision" | "bad_tags" | "already_decided" | "timed_out" | "keep_expired">
+  Result<
+    object,
+    "not_yours" | "suspended" | "bad_decision" | "bad_tags" | "already_decided" | "timed_out" | "keep_expired"
+  >
 > {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
+    if (await isSuspended(tx, askerId)) return fail("suspended", SUSPENDED);
 
     // The types say "keep" or "pass", but the value arrives from a form.
     // An "introduce" let through here would skip the limit on introductions.
@@ -265,12 +285,7 @@ export async function decideAnswer(
     if (held.answer.decision === "introduce" || held.answer.decision === "pass") {
       return fail("already_decided", "You have already decided on this answer.");
     }
-    if (held.answer.slotReturnedAt !== null) {
-      return fail(
-        "timed_out",
-        `This answer waited more than ${UNREAD_RETURN_DAYS} days and has gone back to its writer.`,
-      );
-    }
+    if (wentBackUnread(held.answer, now)) return fail("timed_out", NOT_READ_IN_TIME);
     if (!decisionCanChange(held.answer.decidedAt, now)) {
       return fail(
         "keep_expired",
@@ -299,12 +314,15 @@ export async function tagAnswer(
   answerId: string,
   tag: string,
   now: Date,
-): Promise<Result<{ tags: AnswerTag[] }, "not_yours" | "bad_tags">> {
+): Promise<Result<{ tags: AnswerTag[] }, "not_yours" | "suspended" | "bad_tags" | "timed_out">> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
+    if (await isSuspended(tx, askerId)) return fail("suspended", SUSPENDED);
     const known = knownTags([tag]);
     if (known === null || known.length !== 1) return fail("bad_tags", "That tag is not one we know.");
+    // Like a decision, a tag is a reading of the answer, and this one went unread.
+    if (wentBackUnread(held.answer, now)) return fail("timed_out", NOT_READ_IN_TIME);
     const [tapped] = known;
 
     const stored = held.answer.tags;
@@ -327,9 +345,10 @@ export async function passTheRest(
   askerId: string,
   questionId: string,
   now: Date,
-): Promise<Result<{ passed: number }, "not_yours">> {
+): Promise<Result<{ passed: number }, "not_yours" | "suspended">> {
   const question = await findQuestion(db, questionId);
   if (!question || question.askerId !== askerId) return fail("not_yours", "That is not one of your questions.");
+  if (await isSuspended(db, askerId)) return fail("suspended", SUSPENDED);
 
   return db.transaction(async (tx) => {
     const undecided = await tx
@@ -337,10 +356,13 @@ export async function passTheRest(
       .from(answers)
       .where(and(eq(answers.questionId, questionId), isNull(answers.decision), isNull(answers.slotReturnedAt)))
       .for("update");
-    for (const answer of undecided) {
+    // An answer that has waited too long has gone back to its writer, even
+    // before the job has written it down: it was not read, so it is not passed.
+    const stillHers = undecided.filter((answer) => !wentBackUnread(answer, now));
+    for (const answer of stillHers) {
       await settle(tx, { answer, askerId, questionText: question.text }, { decision: "pass" }, now);
     }
-    return { ok: true, passed: undecided.length };
+    return { ok: true, passed: stillHers.length };
   });
 }
 
@@ -370,19 +392,30 @@ export async function askFollowup(
   answerId: string,
   text: string,
   now: Date,
-): Promise<Result<object, "not_yours" | "not_kept" | "already_asked" | "blocked" | "bad_text">> {
+): Promise<
+  Result<object, "not_yours" | "suspended" | "not_kept" | "already_asked" | "too_late" | "blocked" | "bad_text">
+> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
+    if (await isSuspended(tx, askerId)) return fail("suspended", SUSPENDED);
     const { answer, questionText } = held;
 
-    const stillKept =
-      answer.decision === "keep" && answer.decidedAt !== null && addDays(answer.decidedAt, KEEP_DAYS) > now;
-    if (!stillKept) {
+    const keptUntil = answer.decidedAt === null ? null : addDays(answer.decidedAt, KEEP_DAYS);
+    if (answer.decision !== "keep" || keptUntil === null || keptUntil <= now) {
       return fail("not_kept", `A follow-up can be asked only on an answer you kept in the last ${KEEP_DAYS} days.`);
     }
     if (answer.followupText !== null) {
       return fail("already_asked", "You have already asked your one follow-up on this answer.");
+    }
+    // The reply must be able to arrive while the keep can still become an
+    // introduction. Otherwise the only thing left to do after reading it
+    // would be to pass, and asking would have cost him his time for nothing.
+    if (keptUntil <= addHours(now, FOLLOWUP_REPLY_HOURS)) {
+      return fail(
+        "too_late",
+        `A reply can take up to ${FOLLOWUP_REPLY_HOURS} hours, and this answer can lead to an introduction for less time than that now, so a follow-up is no longer offered on it.`,
+      );
     }
     // A follow-up reaches him, so it needs what an introduction needs: that
     // she may still see him. A block either way, or his account being paused
@@ -420,10 +453,12 @@ export async function replyToFollowup(
   answerId: string,
   text: string,
   now: Date,
-): Promise<Result<object, "not_yours" | "nothing_to_reply_to" | "too_late" | "bad_text">> {
+): Promise<Result<object, "not_yours" | "suspended" | "nothing_to_reply_to" | "too_late" | "bad_text">> {
   return db.transaction(async (tx) => {
     const held = await holdAnswer(tx, answerId);
     if (!held || held.answer.answererId !== answererId) return fail("not_yours", "That is not one of your answers.");
+    // Refusing him for his own suspension tells him nothing about her.
+    if (await isSuspended(tx, answererId)) return fail("suspended", SUSPENDED);
     const { answer } = held;
 
     if (answer.followupText === null || answer.followupAskedAt === null || answer.followupReply !== null) {
@@ -478,20 +513,17 @@ export type MyAnswer = {
 };
 
 function stateOf(
-  answer: { readAt: Date | null; decision: Decision | null; slotReturnedAt: Date | null },
+  answer: { readAt: Date | null; decision: Decision | null; slotReturnedAt: Date | null; createdAt: Date },
   introductionId: string | null,
+  now: Date,
 ): MyAnswer["state"] {
   if (introductionId !== null) return "introduced";
-  if (answer.slotReturnedAt !== null) return "not_read_in_time";
+  if (wentBackUnread(answer, now)) return "not_read_in_time";
   if (answer.readAt !== null || answer.decision !== null) return "read";
   return "waiting";
 }
 
-/**
- * His answers, newest first. `now` is not needed to build the list today; it
- * is taken so that every server function is called the same way.
- */
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
+/** His answers, newest first. */
 export async function myAnswers(db: Db, answererId: string, now: Date): Promise<MyAnswer[]> {
   const rows = await db
     .select({
@@ -519,7 +551,7 @@ export async function myAnswers(db: Db, answererId: string, now: Date): Promise<
     questionText: row.questionText,
     text: row.text,
     createdAt: row.createdAt,
-    state: stateOf(row, row.introductionId),
+    state: stateOf(row, row.introductionId, now),
     followup:
       row.followupText !== null && row.followupAskedAt !== null
         ? {

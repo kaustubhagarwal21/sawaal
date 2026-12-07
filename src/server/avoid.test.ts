@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { avoidList, orders, outbox } from "@/db/schema";
+import { avoidList, events, orders, outbox } from "@/db/schema";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
-import { addToAvoidList, avoidEachOther, avoidListSize, clearAvoidList, excludedByAvoidLists, hashEmail } from "./avoid";
+import {
+  AVOID_LIST_CLEARED,
+  addToAvoidList,
+  avoidEachOther,
+  avoidListSize,
+  clearAvoidList,
+  excludedByAvoidLists,
+  hashEmail,
+} from "./avoid";
 import { refundIntroductionFee } from "./refunds";
 
 describe("the avoid list", () => {
@@ -34,8 +42,24 @@ describe("the avoid list", () => {
     expect(await avoidEachOther(db, ananya, ex)).toBe(true);
     expect(await avoidEachOther(db, ananya, rohit)).toBe(false);
 
-    await clearAvoidList(db, ananya.id);
+    await clearAvoidList(db, ananya.id, NOW);
     expect(await avoidEachOther(db, ananya, ex)).toBe(false);
+  });
+
+  it("dates a clearing, so that the questions open at that moment can be kept away, and dates nothing when the list was empty", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await clearAvoidList(db, ananya.id, NOW);
+    expect(await db.select().from(events)).toEqual([]);
+
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], NOW);
+    await clearAvoidList(db, ananya.id, NOW);
+
+    expect(await avoidListSize(db, ananya.id)).toBe(0);
+    const recorded = await db.select().from(events);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ type: AVOID_LIST_CLEARED, userId: ananya.id, meta: null });
+    expect(recorded[0].at.getTime()).toBe(NOW.getTime());
   });
 });
 

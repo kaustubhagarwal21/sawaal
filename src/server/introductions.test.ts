@@ -21,6 +21,7 @@ import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { decideAnswer } from "./answers";
 import { addToAvoidList } from "./avoid";
 import { sendMessage } from "./chat";
 import {
@@ -36,6 +37,7 @@ import {
   stepBack,
   withdraw,
 } from "./introductions";
+import { REFUND_REASONS } from "./refunds";
 import { blockMember } from "./safety";
 
 const FREE_OR_PAID = { useWaiver: false, simulatePayment: "success" } as const;
@@ -74,6 +76,23 @@ async function anotherIntroductionTo(db: Db, answererId: string, at: Date): Prom
   const result = await introduce(db, asker.id, answer.id, "", at);
   if (!result.ok) throw new Error(result.message);
   return { id: result.introductionId, askerId: asker.id };
+}
+
+/**
+ * A second introduction to the same man, after his free first: he says yes at
+ * NOW and pays. `sheWritesAt` is when she writes after his yes, or null if
+ * she never does.
+ */
+async function paidSecondIntroduction(db: Db, answererId: string, options: { sheWritesAt: Date | null }) {
+  const second = await anotherIntroductionTo(db, answererId, NOW);
+  const yes = await respondYes(db, answererId, second.id, FREE_OR_PAID, NOW);
+  if (!yes.ok || yes.feeBasis !== "paid") throw new Error("Expected a paid yes.");
+  if (options.sheWritesAt !== null) {
+    await db
+      .insert(messages)
+      .values({ introductionId: second.id, senderId: second.askerId, body: "Hello.", createdAt: options.sheWritesAt });
+  }
+  return second;
 }
 
 async function introductionRow(db: Db, id: string) {
@@ -117,18 +136,51 @@ describe("introducing yourself", () => {
     expect(thread[0].createdAt.getTime()).toBe(NOW.getTime());
   });
 
-  it("tells him how long he has, without naming her, and counts the event", async () => {
-    const { db, ananya, rohit, introductionId } = await introduced();
+  it("tells him his answer was read and how long he has, without naming her, and counts both", async () => {
+    const { db, ananya, rohit, answer, introductionId } = await introduced();
 
     const notices = await noticesTo(db, rohit.id);
-    expect(notices).toHaveLength(1);
-    expect(notices[0].body).toContain(`${RESPONSE_WINDOW_HOURS} hours`);
-    expect(notices[0].subject + notices[0].body).not.toContain("Ananya");
-    expect(notices[0].createdAt.getTime()).toBe(NOW.getTime());
+    expect(notices.map((notice) => notice.subject)).toEqual([
+      "Your answer was read",
+      "Someone has introduced themselves to you",
+    ]);
+    // The read notice is word for word the one a keep or a pass sends.
+    expect(notices[0].body).toContain("what a reader decides is never shown");
+    expect(notices[1].body).toContain(`${RESPONSE_WINDOW_HOURS} hours`);
+    for (const notice of notices) {
+      expect(notice.subject + notice.body).not.toContain("Ananya");
+      expect(notice.createdAt.getTime()).toBe(NOW.getTime());
+    }
 
-    const [event] = await db.select().from(events);
-    expect(event).toMatchObject({ type: "introduced", userId: ananya.id });
-    expect(event.meta).toMatchObject({ introductionId });
+    const logged = await db.select().from(events).orderBy(asc(events.id));
+    expect(logged.map((event) => event.type)).toEqual(["answer_read", "introduced"]);
+    expect(logged[0]).toMatchObject({ userId: ananya.id, meta: { answerId: answer.id } });
+    expect(logged[1]).toMatchObject({ userId: ananya.id, meta: { introductionId } });
+  });
+
+  it("sends no second read notice for an answer she had already kept", async () => {
+    const { db, ananya, rohit, answer } = await askedAndAnswered();
+    await db.update(answers).set({ decision: "keep", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
+
+    expect((await introduce(db, ananya.id, answer.id, "", addHours(NOW, 1))).ok).toBe(true);
+    expect((await noticesTo(db, rohit.id)).map((notice) => notice.subject)).toEqual([
+      "Someone has introduced themselves to you",
+    ]);
+  });
+
+  it("holds the answer and looks again, so a pass landing first is never overwritten by an introduction", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+
+    const [introducing, passing] = await Promise.all([
+      introduce(db, ananya.id, answer.id, "", NOW),
+      decideAnswer(db, ananya.id, answer.id, { decision: "pass" }, NOW),
+    ]);
+
+    // Exactly one of the two decisions stands, and the row says which.
+    expect([introducing.ok, passing.ok].filter(Boolean)).toHaveLength(1);
+    const [row] = await db.select().from(answers).where(eq(answers.id, answer.id));
+    expect(row.decision).toBe(introducing.ok ? "introduce" : "pass");
+    expect(await db.select().from(introductions)).toHaveLength(introducing.ok ? 1 : 0);
   });
 
   it("uses the ready-made line when she writes none", async () => {
@@ -534,8 +586,7 @@ describe("withdrawing", () => {
     expect(row.endedAt?.getTime()).toBe(at.getTime());
 
     const notices = await noticesTo(db, rohit.id);
-    expect(notices).toHaveLength(2);
-    const text = notices[1].subject + notices[1].body;
+    const text = notices[notices.length - 1].subject + notices[notices.length - 1].body;
     expect(text).toContain("withdrawn");
     // Her reason is not passed on, and neither is her name.
     expect(text).not.toContain("Changed my mind");
@@ -549,10 +600,9 @@ describe("withdrawing", () => {
     expect(await introductionRow(db, introductionId)).toMatchObject({ status: "withdrawn", endReason: null });
   });
 
-  it(`returns his fee if she withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of his yes`, async () => {
+  it(`returns his fee if she withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of his yes, even after writing`, async () => {
     const { db, rohit, introductionId } = await talking();
-    const second = await anotherIntroductionTo(db, rohit.id, NOW);
-    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: addHours(NOW, 1) });
     const at = addHours(NOW, REFUND_IF_WITHDRAWN_HOURS);
 
     expect((await withdraw(db, second.askerId, second.id, "", at)).ok).toBe(true);
@@ -564,15 +614,70 @@ describe("withdrawing", () => {
     expect((await introductionRow(db, introductionId)).status).toBe("open");
   });
 
-  it("keeps his fee if she withdraws later than that", async () => {
+  it("keeps his fee if she wrote after his yes and withdraws later than that", async () => {
     const { db, rohit } = await talking();
-    const second = await anotherIntroductionTo(db, rohit.id, NOW);
-    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: addHours(NOW, 1) });
 
     expect((await withdraw(db, second.askerId, second.id, "", addHours(NOW, REFUND_IF_WITHDRAWN_HOURS + 1))).ok).toBe(true);
 
     const [order] = await db.select().from(orders);
     expect(order).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
+  it("returns his fee whenever she withdraws without having written since his yes, however late", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+    const at = addDays(NOW, 5);
+
+    expect((await withdraw(db, second.askerId, second.id, "", at)).ok).toBe(true);
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.endedWithoutReply });
+    expect(order.refundedAt?.getTime()).toBe(at.getTime());
+  });
+
+  it("decides the refund on the row as it stands when she withdraws, so a yes just before it is refunded", async () => {
+    const { db, rohit } = await talking();
+    const second = await anotherIntroductionTo(db, rohit.id, NOW);
+
+    // His yes and her withdrawal leave at the same moment; whichever goes first, he never pays for nothing.
+    const [yes, withdrawal] = await Promise.all([
+      respondYes(db, rohit.id, second.id, FREE_OR_PAID, addHours(NOW, 1)),
+      withdraw(db, second.askerId, second.id, "", addHours(NOW, 1)),
+    ]);
+
+    expect(withdrawal.ok).toBe(true);
+    const paid = await db.select().from(orders).where(eq(orders.status, "paid"));
+    expect(paid).toEqual([]);
+    if (yes.ok) expect(await db.select().from(orders)).toHaveLength(1);
+  });
+
+  it("holds the introduction before looking at what she wrote, and decides the refund on that row", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+    const sent: string[] = [];
+    const watched = drizzle((db as unknown as { $client: PGlite }).$client, {
+      schema,
+      logger: { logQuery: (query) => sent.push(query) },
+    }) as unknown as Db;
+
+    expect((await withdraw(watched, second.askerId, second.id, "", addDays(NOW, 2))).ok).toBe(true);
+
+    const holds = sent.findIndex((query) => /from "introductions" where .* for update/i.test(query));
+    const looksAtMessages = sent.findIndex((query) => /from "messages"/i.test(query));
+    const ends = sent.findIndex((query) => /update "introductions"/i.test(query));
+    expect(holds).toBeGreaterThanOrEqual(0);
+    expect(looksAtMessages).toBeGreaterThan(holds);
+    expect(ends).toBeGreaterThan(looksAtMessages);
+  });
+
+  it("refuses an offer whose time has run out, whether or not the lapse has been written down", async () => {
+    const { db, ananya, introductionId } = await introduced();
+
+    expect(await withdraw(db, ananya.id, introductionId, "", addHours(NOW, RESPONSE_WINDOW_HOURS + 1))).toMatchObject({
+      error: "already_ended",
+    });
+    expect((await introductionRow(db, introductionId)).status).toBe("offered");
   });
 
   it("is hers alone to do, only once, and only with a short reason", async () => {
@@ -610,8 +715,7 @@ describe("closing a conversation", () => {
 
   it(`returns his fee when she closes within ${REFUND_IF_WITHDRAWN_HOURS} hours of his yes, as a withdrawal would`, async () => {
     const { db, rohit } = await talking();
-    const second = await anotherIntroductionTo(db, rohit.id, NOW);
-    await respondYes(db, rohit.id, second.id, FREE_OR_PAID, NOW);
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: addHours(NOW, 1) });
     const at = addHours(NOW, REFUND_IF_WITHDRAWN_HOURS);
 
     expect(await closeIntroduction(db, second.askerId, second.id, "", at)).toEqual({ ok: true });
@@ -622,20 +726,29 @@ describe("closing a conversation", () => {
     expect(order.refundReason).toContain(`${REFUND_IF_WITHDRAWN_HOURS} hours`);
   });
 
-  it("keeps his fee when she closes later than that, or when he closes it himself", async () => {
+  it("keeps his fee when she wrote and closes later than that, or when he closes it himself", async () => {
     const late = await talking();
-    const second = await anotherIntroductionTo(late.db, late.rohit.id, NOW);
-    await respondYes(late.db, late.rohit.id, second.id, FREE_OR_PAID, NOW);
+    const second = await paidSecondIntroduction(late.db, late.rohit.id, { sheWritesAt: addHours(NOW, 1) });
     expect((await closeIntroduction(late.db, second.askerId, second.id, "", addHours(NOW, REFUND_IF_WITHDRAWN_HOURS + 1))).ok).toBe(
       true,
     );
     expect((await late.db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
 
     const his = await talking();
-    const third = await anotherIntroductionTo(his.db, his.rohit.id, NOW);
-    await respondYes(his.db, his.rohit.id, third.id, FREE_OR_PAID, NOW);
+    const third = await paidSecondIntroduction(his.db, his.rohit.id, { sheWritesAt: null });
     expect((await closeIntroduction(his.db, his.rohit.id, third.id, "", addHours(NOW, 1))).ok).toBe(true);
     expect((await his.db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
+  it("returns his fee whenever she closes without having written since his yes, however late", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+
+    expect((await closeIntroduction(db, second.askerId, second.id, "", addDays(NOW, 6))).ok).toBe(true);
+    expect((await db.select().from(orders))[0]).toMatchObject({
+      status: "refunded",
+      refundReason: REFUND_REASONS.endedWithoutReply,
+    });
   });
 
   it("is refused to outsiders, before the conversation is open, and with a long reason", async () => {
@@ -753,12 +866,14 @@ describe("letting an introduction lapse", () => {
 
     expect(await settleLapses(db, later)).toBe(1);
 
+    // Dated from the moment his time ran out, not from when the job ran.
+    const ranOut = addHours(NOW, RESPONSE_WINDOW_HOURS);
     const row = await introductionRow(db, introductionId);
     expect(row).toMatchObject({ status: "lapsed", respondedAt: null });
-    expect(row.endedAt?.getTime()).toBe(later.getTime());
+    expect(row.endedAt?.getTime()).toBe(ranOut.getTime());
 
     const [him] = await db.select().from(members).where(eq(members.userId, rohit.id));
-    expect(him.lockedOutUntil?.getTime()).toBe(addDays(later, NO_RESPONSE_LOCKOUT_DAYS).getTime());
+    expect(him.lockedOutUntil?.getTime()).toBe(addDays(ranOut, NO_RESPONSE_LOCKOUT_DAYS).getTime());
     const [her] = await db.select().from(members).where(eq(members.userId, ananya.id));
     expect(her.lockedOutUntil).toBeNull();
 
@@ -766,8 +881,12 @@ describe("letting an introduction lapse", () => {
     expect(toHer).toHaveLength(1);
     expect(toHer[0].body).toContain("can no longer see your profile");
     const toHim = await noticesTo(db, rohit.id);
-    expect(toHim).toHaveLength(2);
-    expect(toHim[1].body).toContain(`${NO_RESPONSE_LOCKOUT_DAYS} days`);
+    expect(toHim.map((notice) => notice.subject)).toEqual([
+      "Your answer was read",
+      "Someone has introduced themselves to you",
+      "An introduction lapsed",
+    ]);
+    expect(toHim[2].body).toContain(`${NO_RESPONSE_LOCKOUT_DAYS} days`);
 
     // Already settled: the next run finds nothing.
     expect(await settleLapses(db, addHours(later, 1))).toBe(0);
