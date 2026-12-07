@@ -27,7 +27,7 @@ import { fairDraw, readingOrder } from "@/lib/fair-draw";
 import { checkQuestionText } from "@/lib/text-checks";
 import { addDays } from "@/lib/time";
 
-import { blockedWith, eligibleAnswerers, filtersOf, findQuestion, isAcceptingAnswers, stubFor } from "./eligibility";
+import { blockedWith, eligibleAnswerers, filtersOf, findQuestion, isAcceptingAnswers, stubAsPosted } from "./eligibility";
 import { findMember, isActive, type MemberRow } from "./facts";
 import { recordEvent } from "./notices";
 import { admitWaiting } from "./places";
@@ -505,10 +505,10 @@ export async function myQuestions(db: Db, askerId: string, now: Date): Promise<M
  *
  * `at` is the moment the stub describes: now, for a question not yet posted;
  * the moment it was posted, for one already asked, which is what its
- * answerers were shown (see `stubFor`).
+ * answerers were shown (see `stubAsPosted`): her age band and her languages
+ * as they were then, so a later edit of her profile cannot make her page
+ * say they were told something they were not.
  */
 export async function stubPreview(db: Db, askerId: string, showLanguages: boolean, at: Date): Promise<string | null> {
-  const asker = await findMember(db, askerId);
-  if (asker === null) return null;
-  return stubFor(asker, showLanguages, at);
+  return stubAsPosted(db, askerId, showLanguages, at);
 }

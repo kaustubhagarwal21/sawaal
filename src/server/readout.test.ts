@@ -21,11 +21,11 @@ const daysAgo = (days: number) => addDays(NOW, -days);
  * Rohit's month, in a city of two askers and three answerers.
  *
  * This week, Ananya's question (two days old):
- *   Rohit   read; she asked him a follow-up, opened his profile and introduced herself; he said yes
+ *   Rohit   read; she asked him a follow-up and introduced herself; he said yes
  *   Imran   not read
  *   Kabir   not read
  * Earlier this month, Meera's question (ten days old):
- *   Rohit   read and passed. She had opened his profile, but before he answered this question
+ *   Rohit   read and passed
  *   Imran   read; she introduced herself and he stepped back
  * Forty days ago, Ananya's older question: Rohit answered. Too old to count.
  *
@@ -50,7 +50,6 @@ async function rohitsMonth() {
   });
   await makeAnswer(db, thisWeek.id, imran.id, { createdAt: hoursAgo(47) });
   await makeAnswer(db, thisWeek.id, kabir.id, { createdAt: hoursAgo(46) });
-  await db.insert(profileViews).values({ viewerId: ananya.id, subjectId: rohit.id, at: hoursAgo(35) });
   await makeIntroduction(db, chosen, ananya.id, {
     status: "open",
     createdAt: hoursAgo(30),
@@ -76,11 +75,6 @@ async function rohitsMonth() {
     createdAt: daysAgo(8),
     respondedAt: daysAgo(7),
   });
-  // Meera opened Rohit's profile before he wrote this answer, and Imran's after his.
-  await db.insert(profileViews).values([
-    { viewerId: meera.id, subjectId: rohit.id, at: daysAgo(9.5) },
-    { viewerId: meera.id, subjectId: imran.id, at: daysAgo(8) },
-  ]);
 
   const old = await makeQuestion(db, ananya.id, { openedAt: daysAgo(40), status: "closed" });
   await makeAnswer(db, old.id, rohit.id, { createdAt: daysAgo(39), readAt: daysAgo(38), decision: "keep", decidedAt: daysAgo(38) });
@@ -124,7 +118,6 @@ describe("who gets a Readout", () => {
     expect(readout?.mine.month).toEqual({
       written: 0,
       read: 0,
-      profilesOpened: 0,
       followupsReceived: 0,
       introductions: 0,
       saidYes: 0,
@@ -142,7 +135,6 @@ describe("what happened to his own answers", () => {
     expect(readout?.mine.week).toEqual({
       written: 1,
       read: 1,
-      profilesOpened: 1,
       followupsReceived: 1,
       introductions: 1,
       saidYes: 1,
@@ -156,7 +148,6 @@ describe("what happened to his own answers", () => {
     expect(readout?.mine.month).toEqual({
       written: 2, // not the one from forty days ago
       read: 2,
-      profilesOpened: 1, // Meera's look came before his answer to her, so it does not count
       followupsReceived: 1,
       introductions: 1,
       saidYes: 1,
@@ -167,16 +158,8 @@ describe("what happened to his own answers", () => {
     const { db, imran } = await rohitsMonth();
     const readout = await getReadout(db, imran.id, NOW);
 
-    expect(readout?.mine.month).toMatchObject({ written: 2, read: 1, profilesOpened: 1, introductions: 1, saidYes: 0 });
-    expect(readout?.mine.week).toMatchObject({ written: 1, read: 0, profilesOpened: 0, introductions: 0 });
-  });
-
-  it("does not count someone else opening his profile, only the person who asked that question", async () => {
-    const { db, meera, kabir } = await rohitsMonth();
-    // Kabir answered Ananya's question. Meera, who never heard from him, opens his profile.
-    await db.insert(profileViews).values({ viewerId: meera.id, subjectId: kabir.id, at: hoursAgo(1) });
-
-    expect((await getReadout(db, kabir.id, NOW))?.mine.week.profilesOpened).toBe(0);
+    expect(readout?.mine.month).toMatchObject({ written: 2, read: 1, introductions: 1, saidYes: 0 });
+    expect(readout?.mine.week).toMatchObject({ written: 1, read: 0, introductions: 0 });
   });
 });
 
@@ -305,6 +288,16 @@ describe("what a Readout must never say", () => {
       const flipped = answer.decision === "pass" ? "keep" : "pass";
       await db.update(answers).set({ decision: flipped }).where(eq(answers.id, answer.id));
     }
+
+    expect(await getReadout(db, rohit.id, NOW)).toEqual(before);
+  });
+
+  it("is the same whether or not the person who asked a question he answered opens his profile", async () => {
+    const { db, meera, rohit } = await rohitsMonth();
+    const before = await getReadout(db, rohit.id, NOW);
+
+    // Meera read and passed his answer to her question; he was never told she asked it.
+    await db.insert(profileViews).values({ viewerId: meera.id, subjectId: rohit.id, at: hoursAgo(1) });
 
     expect(await getReadout(db, rohit.id, NOW)).toEqual(before);
   });

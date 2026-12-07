@@ -4,7 +4,7 @@ import { eq, or } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import { STAYS } from "@/app/(app)/account/account-view";
-import { INTRODUCTION_FEE_INR } from "@/config/rules";
+import { INTRODUCTION_FEE_INR, REFUND_IF_SILENT_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
 import {
   answers,
@@ -40,7 +40,7 @@ import { KEPT_AFTER_DELETION, REFUND_FOR_A_REPORT_WAITING, deleteMyAccount, expo
 import { listNotices, markNoticesRead, unreadNoticeCount } from "./inbox";
 import { myIntroductions } from "./introductions";
 import { notify } from "./notices";
-import { feeFor } from "./payments";
+import { feeFor, settleRefunds } from "./payments";
 import { REFUND_REASONS } from "./refunds";
 import { blockMember, reportMember, resolveReport, subjectRefFor } from "./safety";
 
@@ -679,6 +679,98 @@ describe("deleting an account while a report about it waits for review", () => {
 
     expect((await db.select().from(orders))[0]).toMatchObject({ userId: null, status: "paid", refundedAt: null });
     expect(await refundNotices(db, rohit.id)).toHaveLength(0);
+  });
+});
+
+describe("deleting his account while a conversation he paid for is open", () => {
+  /** When he said yes, so that NOW is exactly the moment her silence earns his fee back. */
+  const YES = addDays(NOW, -REFUND_IF_SILENT_DAYS);
+
+  /**
+   * Neha introduced herself to Kabir, and he said yes at YES and paid. Her
+   * opening line came before his yes; `herReplyAt` adds a message from her
+   * after it.
+   */
+  async function kabirPaidForNeha(herReplyAt?: Date) {
+    const db = await createTestDb();
+    const neha = await makeAsker(db, { name: "Neha" });
+    const kabir = await makeAnswerer(db, { name: "Kabir" });
+    const question = await makeQuestion(db, neha.id, { openedAt: addDays(YES, -3) });
+    const answer = await makeAnswer(db, question.id, kabir.id, {
+      createdAt: addDays(YES, -3),
+      readAt: addDays(YES, -2),
+      decision: "introduce",
+      decidedAt: addDays(YES, -2),
+    });
+    const introduction = await makeIntroduction(db, answer, neha.id, {
+      status: "open",
+      createdAt: addDays(YES, -1),
+      respondedAt: YES,
+      feeBasis: "paid",
+    });
+    await db.insert(orders).values({ userId: kabir.id, introductionId: introduction.id, amountInr: INTRODUCTION_FEE_INR, createdAt: YES });
+    await db.insert(messages).values({ introductionId: introduction.id, senderId: neha.id, body: "I liked your answer.", createdAt: addDays(YES, -1) });
+    if (herReplyAt) {
+      await db.insert(messages).values({ introductionId: introduction.id, senderId: neha.id, body: "Hello.", createdAt: herReplyAt });
+    }
+    return { db, neha, kabir };
+  }
+
+  it(`returns his fee in the deletion itself once ${REFUND_IF_SILENT_DAYS} days have passed since his yes with no word from her`, async () => {
+    const { db, kabir } = await kabirPaidForNeha();
+
+    expect(await deleteMyAccount(db, kabir.id, NOW)).toEqual({ ok: true, deleted: true });
+
+    // The order is kept for the accounts, linked to nobody, and refunded.
+    expect(await db.select().from(orders)).toEqual([
+      expect.objectContaining({
+        userId: null,
+        introductionId: null,
+        status: "refunded",
+        refundedAt: NOW,
+        refundReason: REFUND_REASONS.silentForDays,
+      }),
+    ]);
+    expect(await settleRefunds(db, addDays(NOW, 1))).toBe(0);
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "refunded", refundedAt: NOW });
+  });
+
+  it("returns nothing when he deletes it a day before those days are up, or after she wrote since his yes", async () => {
+    const cases = [
+      { why: "a day early", herReplyAt: undefined, deleteAt: addDays(NOW, -1) },
+      { why: "she wrote", herReplyAt: addDays(YES, 1), deleteAt: NOW },
+    ];
+    for (const { why, herReplyAt, deleteAt } of cases) {
+      const { db, kabir } = await kabirPaidForNeha(herReplyAt);
+
+      expect(await deleteMyAccount(db, kabir.id, deleteAt), why).toEqual({ ok: true, deleted: true });
+
+      expect(await db.select().from(orders), why).toEqual([
+        expect.objectContaining({ userId: null, introductionId: null, status: "paid", refundedAt: null, refundReason: null }),
+      ]);
+      expect(await settleRefunds(db, addDays(NOW, 30)), why).toBe(0);
+    }
+  });
+
+  it("gives up a refund that only a later review could have given: his report still waiting returns nothing, then or when upheld", async () => {
+    // She wrote after his yes, so her silence earned him nothing.
+    const { db, neha, kabir } = await kabirPaidForNeha(addDays(YES, 1));
+    const founder = await makeAccount(db, { role: "founder" });
+    const [introduction] = await db.select({ id: introductions.id }).from(introductions);
+    const filed = await reportMember(
+      db,
+      kabir.id,
+      { subjectId: neha.id, introductionId: introduction.id, category: "asked_for_money", details: "" },
+      addDays(YES, 2),
+    );
+    if (!filed.ok) throw new Error("the report should have been accepted");
+
+    await deleteMyAccount(db, kabir.id, NOW);
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+
+    // The introduction went with his account, so upholding the report finds no fee to return.
+    expect(await resolveReport(db, founder.id, filed.reportId, "warned", addHours(NOW, 1))).toMatchObject({ ok: true, refundedInr: 0 });
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
   });
 });
 

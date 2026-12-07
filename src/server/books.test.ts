@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { ANSWERS_PER_QUESTION, CITY_OPENS_AT_ASKERS, INTRODUCTION_FEE_INR, RESPONSE_WINDOW_HOURS } from "@/config/rules";
 import { GO_NO_GO_ASKERS_PER_WEEK, PILOT_MEASURE_IDS, type PilotMeasureId } from "@/content/books";
 import type { Db } from "@/db";
-import { messages, orders, users } from "@/db/schema";
+import { blocks, messages, orders, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
@@ -209,6 +209,47 @@ describe("the funnel", () => {
     expect(books.funnel.find((step) => step.id === "introduced")?.of).toBe("answered");
     expect(books.funnel.find((step) => step.id === "met")?.of).toBe("saidYes");
   });
+
+  it.each(["she blocked him", "he blocked her"] as const)(
+    "does not count a word that they met given at or after a block between the two (%s)",
+    async (who) => {
+      const { db, founder } = await withFounder();
+      const ananya = await makeAsker(db);
+      const question = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -10) });
+      const blockedAt = addDays(NOW, -2);
+      // Three conversations, each ended by an ordinary goodbye and then a
+      // block. The one who was blocked keeps the We met button, and says they
+      // met an hour before the block, at it, or an hour after.
+      const pairs: { blockerId: string; blockedId: string; at: Date }[] = [];
+      for (const saidAt of [addHours(blockedAt, -1), blockedAt, addHours(blockedAt, 1)]) {
+        const man = await makeAnswerer(db);
+        const answer = await makeAnswer(db, question.id, man.id, { createdAt: addDays(NOW, -9) });
+        const sheBlocked = who === "she blocked him";
+        await makeIntroduction(db, answer, ananya.id, {
+          status: "closed",
+          createdAt: addDays(NOW, -8),
+          respondedAt: addDays(NOW, -7),
+          feeBasis: "first_free",
+          endedAt: addDays(NOW, -3),
+          endedBy: ananya.id,
+          ...(sheBlocked ? { metAnswererAt: saidAt } : { metAskerAt: saidAt }),
+        });
+        pairs.push(
+          sheBlocked
+            ? { blockerId: ananya.id, blockedId: man.id, at: blockedAt }
+            : { blockerId: man.id, blockedId: ananya.id, at: blockedAt },
+        );
+      }
+      const met = async () => steps(await booksAt(db, founder.id, NOW)).met;
+      // Without the blocks, each word would count.
+      expect(await met()).toEqual([3, 1]);
+
+      await db.insert(blocks).values(pairs);
+
+      // Only the word given before its block counts.
+      expect(await met()).toEqual([1, 1 / 3]);
+    },
+  );
 
   it("gives no share where there is nothing to divide by", async () => {
     const { db, founder } = await withFounder();

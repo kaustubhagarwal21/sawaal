@@ -110,6 +110,7 @@ export const TERMS_DOC: Doc = {
         "In a live service a refund would go back to the payment method it came from. In this prototype the payment record is marked refunded and you are told.",
         "There is no refund because a conversation that did begin went nowhere. That is said here so that nobody pays expecting otherwise.",
         `If you end the introduction yourself before ${REFUND_IF_SILENT_DAYS} days have passed since your yes, only a report you made about the asker in it can still return the fee.`,
+        "If you delete your account while a report you made about the asker is still waiting for review, that report can no longer return the fee.",
         "The fee is returned in full in each of these cases:",
       ],
       bullets: [
@@ -141,7 +142,7 @@ export const TERMS_DOC: Doc = {
     {
       heading: "Hiding, suspension and leaving",
       paragraphs: [
-        "A report of an intimate image, or of a fake or impersonating profile, hides the reported profile at once, before any person has reviewed it. The grievance page explains why.",
+        "A report of an intimate image, or of a fake or impersonating profile, can hide the reported profile at once, before any person has reviewed it. The grievance page lists when it does, and explains why.",
         "After review a report can be dismissed, or lead to a warning or a suspension. A suspended member sees nobody and is seen by nobody.",
         "You can delete your account at any time from your Account page. The privacy page lists what is removed and the little that survives.",
         "Deleting an account is not a way round a suspension, a block or a used free introduction: if you join again with the same eLitmus record, they carry over, and after a suspension joining again is refused.",

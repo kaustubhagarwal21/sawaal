@@ -577,6 +577,112 @@ describe("her filters are applied to him as he was when the question reached him
   });
 });
 
+describe("an open question is judged by her profile as it was when she posted it, and by his age then", () => {
+  const EDIT = {
+    aboutWeekend: "Long walks.",
+    aboutSurprise: "I can fix a bicycle.",
+    aboutLookingFor: "Someone kind.",
+    roleTitle: "Engineer",
+    showCollege: false,
+  };
+
+  /**
+   * Everything he can find out about these questions by looking, in a form
+   * two worlds can be compared in: each question he is shown, by its place in
+   * `questionIds`, with its stub, and what each answer attempt would meet.
+   */
+  async function whatHeIsTold(db: Db, answererId: string, questionIds: string[], at: Date) {
+    const shown = (await openQuestionsFor(db, answererId, at))
+      .map((item) => ({ question: questionIds.indexOf(item.questionId), stub: item.stub }))
+      .sort((a, b) => a.question - b.question);
+    const refusals = await Promise.all(questionIds.map((questionId) => whyCannotAnswer(db, answererId, questionId, at)));
+    return { shown, refusals };
+  }
+
+  it("her editing her languages changes nothing he is told, whether the open question is hers or a stranger's", async () => {
+    const worlds = [];
+    for (const hersIsTheQuestion of [true, false]) {
+      const db = await createTestDb();
+      const priya = await makeAsker(db, { languages: ["English", "Hindi"] });
+      const stranger = await makeAsker(db, { languages: ["English", "Hindi"] });
+      const rohit = await makeAnswerer(db, { languages: ["English", "Kannada"] });
+      const [showsHerLanguages, other] = hersIsTheQuestion ? [priya, stranger] : [stranger, priya];
+      const ids = [
+        (await makeQuestion(db, showsHerLanguages.id, { openedAt: POSTED, showLanguagesInStub: true })).id,
+        (await makeQuestion(db, other.id, { openedAt: addHours(POSTED, -48) })).id,
+      ];
+      const before = await whatHeIsTold(db, rohit.id, ids, NOW);
+      expect(before.shown.map((item) => item.question)).toEqual([0, 1]);
+
+      expect((await updateProfile(db, priya.id, { ...EDIT, languages: ["English", "Hindi", "Kannada"] }, NOW)).ok).toBe(
+        true,
+      );
+
+      const after = await whatHeIsTold(db, rohit.id, ids, LATER);
+      expect(after).toEqual(before);
+      worlds.push(after);
+    }
+    expect(worlds[0]).toEqual(worlds[1]);
+  });
+
+  it("a language she drops or adds neither takes her open question from a man it reached nor brings it to one her filter kept it from", async () => {
+    const db = await createTestDb();
+    const priya = await makeAsker(db, { languages: ["English", "Kannada"] });
+    const rohit = await makeAnswerer(db, { languages: ["Kannada"] });
+    const imran = await makeAnswerer(db, { languages: ["Tamil"] });
+    const question = await makeQuestion(db, priya.id, { openedAt: POSTED, requireSharedLanguage: true });
+    const both = async (at: Date) => ({
+      rohit: await whatHeIsTold(db, rohit.id, [question.id], at),
+      imran: await whatHeIsTold(db, imran.id, [question.id], at),
+    });
+    const before = await both(NOW);
+    expect(before.rohit.refusals).toEqual([null]);
+    expect(before.imran.refusals).toEqual(["not_eligible"]);
+
+    // She drops the language she shares with Rohit and adds Imran's.
+    expect((await updateProfile(db, priya.id, { ...EDIT, languages: ["English", "Tamil"] }, NOW)).ok).toBe(true);
+
+    expect(await both(LATER)).toEqual(before);
+    // A question she posts afterwards is judged with what she has now.
+    const next = await makeQuestion(db, priya.id, { openedAt: LATER, requireSharedLanguage: true });
+    expect(await whyCannotAnswer(db, rohit.id, next.id, AFTER_LATER_DRAW)).toBe("not_eligible");
+    expect(await whyCannotAnswer(db, imran.id, next.id, AFTER_LATER_DRAW)).toBeNull();
+    await expectChecksAgree(db, rohit.id, [question.id, next.id], AFTER_LATER_DRAW);
+    await expectChecksAgree(db, imran.id, [question.id, next.id], AFTER_LATER_DRAW);
+  });
+
+  it("a question at the edge of her age range neither appears nor disappears for him at the new year", async () => {
+    const db = await createTestDb();
+    const posted = new Date("2026-12-30T12:00:00Z");
+    const beforeNewYear = new Date("2026-12-31T23:00:00Z");
+    const afterNewYear = new Date("2027-01-01T01:00:00Z");
+    const priya = await makeAsker(db);
+    // Ages come from the year of birth: Rohit is 26 in 2026 and 27 from New
+    // Year's Day; Imran is 23, then 24.
+    const rohit = await makeAnswerer(db, { birthYear: 2000 });
+    const imran = await makeAnswerer(db, { birthYear: 2003 });
+    const upTo26 = await makeQuestion(db, priya.id, { openedAt: posted, minAge: 20, maxAge: 26 });
+    const from24 = await makeQuestion(db, priya.id, { openedAt: posted, minAge: 24, maxAge: 31 });
+    const ids = [upTo26.id, from24.id];
+
+    const rohitBefore = await whatHeIsTold(db, rohit.id, ids, beforeNewYear);
+    const imranBefore = await whatHeIsTold(db, imran.id, ids, beforeNewYear);
+    expect(rohitBefore.refusals).toEqual([null, null]);
+    expect(imranBefore.refusals).toEqual([null, "not_eligible"]);
+
+    expect(await whatHeIsTold(db, rohit.id, ids, afterNewYear)).toEqual(rohitBefore);
+    expect(await whatHeIsTold(db, imran.id, ids, afterNewYear)).toEqual(imranBefore);
+
+    // A question posted in the new year is judged with the age he has then.
+    const next = await makeQuestion(db, priya.id, { openedAt: afterNewYear, minAge: 24, maxAge: 26 });
+    const afterItsDraw = addHours(afterNewYear, FAIR_DRAW_HOURS + 1);
+    expect(await whyCannotAnswer(db, rohit.id, next.id, afterItsDraw)).toBe("not_eligible");
+    expect(await whyCannotAnswer(db, imran.id, next.id, afterItsDraw)).toBeNull();
+    await expectChecksAgree(db, rohit.id, [...ids, next.id], afterItsDraw);
+    await expectChecksAgree(db, imran.id, [...ids, next.id], afterItsDraw);
+  });
+});
+
 // ------------------------------------------- every write to what the rule reads
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");

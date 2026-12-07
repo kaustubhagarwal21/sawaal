@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { introductionRuleParts, introductionRuleSentence } from "@/app/(app)/question/question-view";
+import { AUTO_HIDE_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
 import {
   AGE_BAND_YEARS,
   ALLOWANCE_MAX,
@@ -464,7 +465,22 @@ describe("refunds, wherever a page states them", () => {
       moderation,
       "A suspension also returns the fee of every conversation it ends with someone who paid to talk to the member.",
     );
+    // resolveReport asks refundWhenAnswererEnds for every introduction a suspension ends in which the member
+    // suspended is the one who paid, so a refund the asker's silence had already earned is not lost.
+    expectSaid(
+      moderation,
+      "If the member suspended is the one who paid, the fee still goes back once {REFUND_IF_SILENT_DAYS} days have passed since the yes with nothing written by the asker.",
+    );
     expectSaid(moderation, "the fee for the introduction reported is returned", false);
+  });
+
+  it("say in the terms that a report of his still waiting when he deletes his account can no longer return the fee", () => {
+    // Once he has deleted his account, neither the report nor the kept order names the introduction any more
+    // (deleteMyAccount in src/server/account.ts), so a later review has no fee to return.
+    const refunds = TERMS_DOC.sections.find((section) => section.heading === "Refunds");
+    expect(refunds?.paragraphs).toContain(
+      "If you delete your account while a report you made about the asker is still waiting for review, that report can no longer return the fee.",
+    );
   });
 
   it("are pointed to in the terms, with one example, in the line he reads before answering", () => {
@@ -493,6 +509,14 @@ describe("refunds, wherever a page states them", () => {
     expect(`${atLimit.before}${atLimit.after}`).toBe(
       introductionRuleSentence(MAX_INTRODUCTIONS_PER_QUESTION, MAX_INTRODUCTIONS_PER_QUESTION),
     );
+  });
+
+  it("are a link to the terms in her line on the question page, in the link style his line uses", () => {
+    const question = screenWords("src/app/(app)/question/[id]/page.tsx");
+    expectSaid(question, "introductionRuleParts(question.introductionsUsed, question.introductionsAllowed)");
+    expect(question).toMatch(/<Link href="\/legal\/terms" className="link"> \{(\w+)\.terms\} <\/Link>/);
+    // The whole line as one piece of text would leave the terms unlinked.
+    expectSaid(question, "introductionRuleSentence(", false);
   });
 
   it("list on the decisions page every case the terms list", () => {
@@ -558,6 +582,180 @@ describe("blocking, wherever a page states where it is", () => {
     expect(text).toMatch(/Seen by[^.]*stop showing your profile/);
     expect(text).toContain("That is not a block: a question they ask later can still reach you.");
   });
+
+  it("is offered beside a report on the grievance page only where the reporter knows who the person is", () => {
+    const howTo = GRIEVANCE_DOC.sections.find((section) => section.heading === "How to complain");
+    const text = (howTo?.paragraphs ?? []).join("\n");
+    expect(text).not.toContain("You can block the person at the same moment.");
+    expect(text).toContain("Where you know who the person is, you can block them at the same moment.");
+    // Through an answer to someone who has not introduced themselves there is no block and no report, only taking the
+    // answer back: his answer page has neither, and its Seen-by line offers nothing else (src/app/(app)/seen-by/lines.ts).
+    expect(text).toMatch(/not introduced themselves to you[^.]*cannot block or report them through your answer/);
+    expect(text).toContain('your Seen by list offers "Stop showing my profile to this person" instead');
+    expect(text).toContain("is not a block, so a question they ask later can still reach you.");
+    expect(text).toContain("To complain about them or their question, write to the Grievance Officer.");
+    // Having seen their name while the introduction waited does not make a block possible once it has ended
+    // unanswered: its page names nobody and offers a report alone (src/app/(app)/chat/[id]/page.tsx).
+    const endedUnanswered =
+      "An introduction that ended before you replied leaves them unnamed too, so its page offers a report and no block.";
+    expect(text).toContain(endedUnanswered);
+    expect(passagesOf(SAFETY_DOC).some((passage) => passage.includes(endedUnanswered))).toBe(true);
+  });
+});
+
+/** "every answer", or a list ending in one ("every profile, answer and ..."), without "you read" after it. */
+const EVERY_ANSWER = /\bevery (?:\w+, )*answer\b(?! you read)/i;
+
+describe("the Report button, wherever a page states where it is", () => {
+  it("is beside every answer you read, never beside every answer", () => {
+    // The writer of an answer finds no Report button beside it: not on his answer page, not on its Seen-by line.
+    const misplaced = DOCS.flatMap((doc) => passagesOf(doc).map((passage) => `${doc.slug}: ${passage}`)).filter(
+      (passage) => /\b(report|block)\b/i.test(passage) && EVERY_ANSWER.test(passage),
+    );
+    expect(misplaced).toEqual([]);
+    expect(GRIEVANCE_DOC.summary).toContain("every answer you read");
+  });
+
+  it("the check above notices every answer said without the words that limit it", () => {
+    expect(EVERY_ANSWER.test("You can report a person from every profile, answer and conversation.")).toBe(true);
+    expect(EVERY_ANSWER.test("It is on every profile, every answer and every conversation.")).toBe(true);
+    expect(EVERY_ANSWER.test("Block: on every profile and conversation, and beside every answer you read.")).toBe(false);
+  });
+});
+
+describe("the founder's queue, on whether a reported profile is hidden", () => {
+  it("says whether a report is keeping it hidden, which is all the line knows", () => {
+    // The line reads the hide a report sets (members.hiddenPendingReview, in listReports). A member who is
+    // suspended or paused is out of view with that flag down, so "not hidden" would be false of her.
+    const moderation = screenWords("src/app/(founder)/founder/moderation/page.tsx");
+    expectSaid(moderation, "so each report below says whether a report is keeping the profile hidden now.");
+    expectSaid(moderation, '"A report is keeping their profile hidden."');
+    expectSaid(moderation, '"No report is keeping their profile hidden."');
+    expectSaid(moderation, "says whether the profile is hidden now", false);
+    expectSaid(moderation, "Their profile is not hidden.", false);
+    expectSaid(moderation, "Their profile is hidden at the moment.", false);
+  });
+});
+
+/** Words that say something happens before anyone has looked. */
+const AT_ONCE = /\b(at once|immediately|straight away|the moment it is filed)\b/i;
+
+/** A sentence that says a profile is hidden, or that something hides one, before anyone has looked. */
+function claimsHidingAtOnce(sentence: string): boolean {
+  return /\b(hides?|is hidden|are hidden)\b/i.test(sentence) && AT_ONCE.test(sentence);
+}
+
+/** Words that send the reader to the grievance page for when a report hides a profile, not only for why. */
+const POINTS_TO_WHEN = /grievance page[^.]*\b(when|cases)\b|\b(when|cases)\b[^.]*grievance page/i;
+
+/** Every string inside a value, however deeply it sits in arrays and objects. */
+function stringsIn(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsIn);
+  if (value !== null && typeof value === "object") return Object.values(value).flatMap(stringsIn);
+  return [];
+}
+
+/** The sentences that say a report hides a profile at once as if every such report did, rather than that one can. */
+function unconditionalHidingIn(passages: readonly string[]): string[] {
+  return passages.flatMap(sentencesOf).filter((sentence) => claimsHidingAtOnce(sentence) && !/\bcan hide\b/i.test(sentence));
+}
+
+describe("a report hiding a profile at once, wherever a page says so", () => {
+  const conditions = () =>
+    GRIEVANCE_DOC.sections.find((section) => section.heading === "Why some reports hide a profile at once");
+
+  it("is given all its conditions once, on the grievance page, as the server applies them", () => {
+    // fileReport and reportByAnswer in src/server/safety.ts. The report form says the same in its own words
+    // (REPORT_FORM_NOTE in src/components/safety/sentences.ts).
+    const text = (conditions()?.paragraphs ?? []).join("\n");
+    for (const category of AUTO_HIDE_CATEGORIES) expect(text).toContain(`"${REPORT_CATEGORY_LABELS[category]}"`);
+    expect(text).toContain("a report of these kinds hides a profile at once only when all of the following hold.");
+    // mayHideOnTheirWord looks for an earlier report from the same account. A deleted account leaves no link to the
+    // one its owner joins with again, so the page promises the rule for an account, not for a person.
+    expect(text).toContain("No earlier report from your account has already hidden that person.");
+    expect(text).not.toContain("only once");
+    expect(text).toContain("Your own profile is not paused or hidden.");
+    // reportByAnswer is used only from the page of an introduction made through the reporter's answer. Whether he
+    // ever answered a question of the person reported changes nothing anywhere else, and must not: he may not learn it.
+    expect(text).toContain(
+      "And if you report them from the page of an introduction they made through your answer to their question, " +
+        "that introduction is still going or you have replied to it.",
+    );
+    expect(text).not.toContain("if you answered their question");
+    expect(text).toContain(
+      `Otherwise the report waits for a person and hides nobody, and a person must still act on it within ${TAKEDOWN_HOURS} hours.`,
+    );
+  });
+
+  it("is said everywhere else in that section as something a report can do, so nothing there contradicts the conditions", () => {
+    const paragraphs = conditions()?.paragraphs ?? [];
+    const others = paragraphs.filter((paragraph) => !paragraph.includes("only when all of the following hold"));
+    expect(others).toHaveLength(paragraphs.length - 1);
+    expect(unconditionalHidingIn(others)).toEqual([]);
+    expect(others[0]).toContain("can hide the reported profile and photo at once");
+    expect(others[0]).toContain("When one does, nobody can see that profile until a person has looked at the report.");
+  });
+
+  it("is said on every other page with a pointer to those conditions, never as if every such report did it", () => {
+    const unqualified: string[] = [];
+    for (const doc of DOCS) {
+      const passages = [
+        doc.summary,
+        ...doc.sections
+          .filter((section) => section !== conditions())
+          .flatMap((section) => [...section.paragraphs, ...(section.bullets ?? [])]),
+      ];
+      for (const passage of passages) {
+        const aboutReports = /\breports?\b/i.test(passage);
+        if (aboutReports && sentencesOf(passage).some(claimsHidingAtOnce) && !POINTS_TO_WHEN.test(passage)) {
+          unqualified.push(`${doc.slug}: ${passage}`);
+        }
+      }
+    }
+    // The founder's queue is all about reports, so every sentence there counts, and it carries its own pointer.
+    for (const sentence of sentencesOf(screenWords("src/app/(founder)/founder/moderation/page.tsx"))) {
+      if (claimsHidingAtOnce(sentence) && !POINTS_TO_WHEN.test(sentence)) unqualified.push(`moderation: ${sentence}`);
+    }
+    expect(unqualified).toEqual([]);
+  });
+
+  it("is said on the decisions page and in the founder's Books with the same pointer", async () => {
+    const books = await import("./books");
+    const passages = [
+      ...DECISIONS.flatMap((decision) => [
+        decision.title,
+        decision.decision,
+        decision.why,
+        decision.assumption,
+        decision.killLine ?? "",
+        ...decision.rejected.flatMap((rejected) => [rejected.option, rejected.reason]),
+      ]),
+      ...stringsIn(Object.values(books)),
+    ];
+    const unqualified = passages.filter(
+      (passage) =>
+        /\breports?\b/i.test(passage) && sentencesOf(passage).some(claimsHidingAtOnce) && !POINTS_TO_WHEN.test(passage),
+    );
+    expect(unqualified).toEqual([]);
+  });
+
+  it("the check above notices a claim made without the conditions, and a pointer that gives only the reason", () => {
+    expect(claimsHidingAtOnce("Reports of these kinds hide that person's profile at once.")).toBe(true);
+    expect(claimsHidingAtOnce("The profile is hidden the moment it is filed.")).toBe(true);
+    expect(claimsHidingAtOnce("The profile is hidden by software straight away.")).toBe(true);
+    expect(claimsHidingAtOnce("It also notes whether a report hid a profile at once.")).toBe(false);
+    expect(POINTS_TO_WHEN.test("The grievance page explains why.")).toBe(false);
+    expect(POINTS_TO_WHEN.test("The grievance page lists when they do.")).toBe(true);
+    expect(POINTS_TO_WHEN.test("In the cases the grievance page lists, software hides the profile.")).toBe(true);
+    // The words the grievance section had before its conditions were written out, which an edit could bring back.
+    expect(
+      unconditionalHidingIn([
+        "Reports of these kinds hide the reported profile and photo immediately, before any person has reviewed it.",
+      ]),
+    ).toHaveLength(1);
+    expect(unconditionalHidingIn(["Reports of these kinds can hide the reported profile and photo at once."])).toEqual([]);
+  });
 });
 
 /** Every source file under src/, tests left out, with its path from the project's folder in forward slashes. */
@@ -609,6 +807,10 @@ describe("the event log, wherever its uses are stated", () => {
     expect(log).toContain("shows how far you have got in joining");
     expect(log).toContain("judge each question by the choices you had");
     expect(log).toContain("It also notes whether a report hid a profile at once");
+    // The once rule looks for an earlier report from the same account (mayHideOnTheirWord in src/server/safety.ts),
+    // and a deleted account leaves no link to the one its owner joins with again.
+    expect(log).toContain("the reports from one account can do that to the same person only once");
+    expect(log).not.toContain("one member's reports");
     expect(log).toContain("if you could not be seen during their time to reply, they are not locked out");
   });
 });

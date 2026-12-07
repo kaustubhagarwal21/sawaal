@@ -19,8 +19,10 @@ import {
   eligibleAnswerers,
   isAcceptingAnswers,
   openQuestionsFor,
+  stubAsPosted,
   whyCannotAnswer,
 } from "./eligibility";
+import { updateProfile } from "./members";
 import { stubPreview } from "./questions";
 
 /** Filters that let anyone through, so a test can change one thing at a time. */
@@ -429,6 +431,24 @@ describe("the questions he may answer", () => {
     expect(item.stub).toBe("A woman, 20-23, in Bengaluru.");
     // Her own page says the same as his.
     expect(await stubPreview(db, ananya.id, false, postedAt)).toBe(item.stub);
+  });
+
+  it("gives her languages as they were when she posted, on his list and in the stub her own page is given", async () => {
+    const db = await createTestDb();
+    const priya = await makeAsker(db, { languages: ["English", "Hindi"] });
+    const rohit = await makeAnswerer(db, { languages: ["English"] });
+    const question = await makeQuestion(db, priya.id, { ...AFTER_THE_DRAW, showLanguagesInStub: true });
+    const lines = { aboutWeekend: "Long walks.", aboutSurprise: "I can fix a bicycle.", aboutLookingFor: "Someone kind." };
+    const edit = { ...lines, roleTitle: "Engineer", showCollege: false, languages: ["English", "Tamil"] };
+    expect((await updateProfile(db, priya.id, edit, NOW)).ok).toBe(true);
+    const later = addHours(NOW, 1);
+
+    const [item] = await openQuestionsFor(db, rohit.id, later);
+    expect(item.stub).toBe("A woman, 24-27, in Bengaluru. Speaks English and Hindi.");
+    expect(await stubAsPosted(db, priya.id, true, question.openedAt)).toBe(item.stub);
+    // A question she has yet to post is described as she is now.
+    expect(await stubAsPosted(db, priya.id, true, later)).toBe("A woman, 24-27, in Bengaluru. Speaks English and Tamil.");
+    expect(await stubAsPosted(db, randomUUID(), true, later)).toBeNull();
   });
 
   it("mentions her languages only if she chose to show them, and has no hint for a question in her own words", async () => {

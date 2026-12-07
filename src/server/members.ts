@@ -223,35 +223,45 @@ export async function updateProfile(
     return fail("bad_text", "Each of the three lines about you needs something in it.");
   }
 
-  let languages = member.languages;
+  // Left out: what is stored stays, as read from the row held below.
+  let languages: string[] | undefined;
   if (input.languages !== undefined) {
     const checked = checkedLanguages(input.languages);
     if (!checked) return fail("invalid", "Please choose at least one language from the list.");
     languages = checked;
   }
-  let intent = member.intent;
+  let intent: Intent | undefined;
   if (input.intent !== undefined) {
     if (!isOneOf(INTENTS, input.intent)) return fail("invalid", "Please choose what you are looking for from the list.");
     intent = input.intent;
   }
 
-  await db
-    .update(members)
-    .set({
-      aboutWeekend: aboutWeekend.text,
-      aboutSurprise: aboutSurprise.text,
-      aboutLookingFor: aboutLookingFor.text,
-      roleTitle: roleTitle.text || null,
-      showCollege: input.showCollege,
-      languages,
-      intent,
-    })
-    .where(eq(members.userId, userId));
-  // Dated, so that a report about what a profile said can be matched to when
-  // it was written. The text itself is not copied into the event; the
-  // languages and intent it replaced are, because an asker's filters go on
-  // being applied to those for every question already open (see apart.ts).
-  await recordEvent(db, { type: PROFILE_UPDATED, userId, meta: { before: filterFactsReplacedBy(member) }, now });
+  // The change and its record are written together. The record is dated, so
+  // that a report about what a profile said can be matched to when it was
+  // written. The text itself is not copied into it; the languages and intent
+  // it replaces are, because every question already open goes on being
+  // judged with those: his, for her filters; hers, for her filters and her
+  // stub (see src/server/apart.ts). A change standing without its record
+  // would have those questions judged with the new values. The row is held
+  // while it is read, as setPrivacyChoices does, so two saves at once cannot
+  // both claim to replace the same languages, nor one undo the other's change.
+  await db.transaction(async (tx) => {
+    const [held] = await tx.select().from(members).where(eq(members.userId, userId)).for("update");
+    const current = held ?? member;
+    await tx
+      .update(members)
+      .set({
+        aboutWeekend: aboutWeekend.text,
+        aboutSurprise: aboutSurprise.text,
+        aboutLookingFor: aboutLookingFor.text,
+        roleTitle: roleTitle.text || null,
+        showCollege: input.showCollege,
+        languages: languages ?? current.languages,
+        intent: intent ?? current.intent,
+      })
+      .where(eq(members.userId, userId));
+    await recordEvent(tx, { type: PROFILE_UPDATED, userId, meta: { before: filterFactsReplacedBy(current) }, now });
+  });
   return { ok: true };
 }
 

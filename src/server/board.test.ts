@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { INTRODUCTION_FEE_INR } from "@/config/rules";
-import { orders } from "@/db/schema";
+import { blocks, orders } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { inBothWorlds, whatImranSees } from "../../test/two-worlds";
 import { countedUpTo, getBoard, median, periodStats } from "./board";
+import { markMet } from "./introductions";
+import { blockMember } from "./safety";
 
 const hoursAgo = (hours: number) => addHours(NOW, -hours);
 const daysAgo = (days: number) => addDays(NOW, -days);
@@ -173,6 +176,50 @@ describe("a city's figures for a period", () => {
 
     expect((await periodStats(db, "bengaluru", 7, NOW)).firstMeetings).toBe(2);
   });
+
+  it.each(["she blocked him", "he blocked her"] as const)(
+    "counts a word that they met whenever it was given, so the figure says nothing of a block between the two (%s)",
+    async (who) => {
+      const { db, ananya, one } = await smallCity();
+      const blockedAt = hoursAgo(24);
+      // Three more conversations this week, each ended by an ordinary goodbye
+      // and then a block. The one who was blocked keeps the We met button, so
+      // as not to be told of the block, and says they met an hour before the
+      // block, at it, or an hour after.
+      const pairs: { blockerId: string; blockedId: string; at: Date }[] = [];
+      for (const saidAt of [addHours(blockedAt, -1), blockedAt, addHours(blockedAt, 1)]) {
+        const man = await makeAnswerer(db);
+        const answer = await makeAnswer(db, one.id, man.id, { createdAt: hoursAgo(30), readAt: hoursAgo(29) });
+        const sheBlocked = who === "she blocked him";
+        await makeIntroduction(db, answer, ananya.id, {
+          status: "closed",
+          createdAt: hoursAgo(28),
+          respondedAt: hoursAgo(27),
+          feeBasis: "waiver",
+          endedAt: hoursAgo(26),
+          endedBy: ananya.id,
+          ...(sheBlocked ? { metAnswererAt: saidAt } : { metAskerAt: saidAt }),
+        });
+        pairs.push(
+          sheBlocked
+            ? { blockerId: ananya.id, blockedId: man.id, at: blockedAt }
+            : { blockerId: man.id, blockedId: ananya.id, at: blockedAt },
+        );
+      }
+      const counted = async () => [
+        (await periodStats(db, "bengaluru", 7, NOW)).firstMeetings,
+        (await periodStats(db, "bengaluru", 28, NOW)).firstMeetings,
+      ];
+      // Without the blocks, each word counts beside the city's one meeting.
+      expect(await counted()).toEqual([4, 4]);
+
+      await db.insert(blocks).values(pairs);
+
+      // With them, too: a figure that left out a word given after a block
+      // would tell the one who gave it that they had been blocked.
+      expect(await counted()).toEqual([4, 4]);
+    },
+  );
 
   it("leaves out anything dated after the moment it is asked about", async () => {
     const { db } = await smallCity();
@@ -347,5 +394,27 @@ describe("what can be learnt by watching the Board", () => {
     const board = await getBoard(db, "bengaluru", NOW);
     expect(board.answerersPerAsker).toBe(3);
     expect(board.numbers.askers).toBe(21);
+  });
+
+  it("does not tell him, the next morning, that the person who asked a question he answered blocked him", async () => {
+    // Meera's introduction to Imran was talked through and ended as an
+    // ordinary goodbye. He has also answered q2 without being told who asked
+    // it. Its asker (Meera in one world, Priya in the other) blocks him, and an
+    // hour later he says on Meera's conversation that they met, as he still
+    // may. The next morning his word reaches the city's figures: the Board,
+    // which anyone can look at, and his Readout, which gives them exactly.
+    const nextMorning = addDays(NOW, 1);
+    const [hers, strangers] = await inBothWorlds({ introduction: "closed" }, async (world) => {
+      const askerOfQ2 = world.askerOfQ2 === "meera" ? world.meera : world.priya;
+      expect((await blockMember(world.db, askerOfQ2.id, world.imran.id, NOW)).ok).toBe(true);
+      expect(await markMet(world.db, world.imran.id, world.introduction.id, addHours(NOW, 1))).toEqual({ ok: true });
+      return {
+        board: await getBoard(world.db, world.imran.city, nextMorning),
+        seen: await whatImranSees(world, nextMorning),
+      };
+    });
+
+    expect(strangers.board.periods.week.firstMeetings).toBe(1);
+    expect(hers).toEqual(strangers);
   });
 });

@@ -246,6 +246,7 @@ describe("the revenue arithmetic", () => {
     expect(basis).toContain(`within ${REFUND_IF_WITHDRAWN_HOURS} hours of the yes`);
     expect(basis).toContain("deletes their account or is removed while the two are talking");
     expect(basis).toContain("the answerer's report about the asker is upheld");
+    expect(basis).toContain("is still waiting for review when the asker deletes their account");
   });
 
   it("names the routes to money that matters, the family page with its price", () => {

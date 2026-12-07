@@ -35,8 +35,10 @@ import { findMember, type MemberRow } from "./facts";
  * judgement is made when the question is offered, when an answer is written
  * and when the asker introduces herself, so the three can never disagree.
  * After that, no later change opens or closes a profile: only a block does.
- * His languages and what he is looking for, which her filters look at, are
- * treated the same way (see FilterFacts).
+ * What her filters and her stub look at is treated the same way: his
+ * languages and what he is looking for as they were when the question reached
+ * him, her languages as they were when she posted it (see FilterFacts), and
+ * his age in the year she posted it (eligibility.ts works ages out then).
  *
  * The rule holds only if every change after joining leaves a dated record of
  * what it replaced: a change with no record would have the questions already
@@ -50,8 +52,8 @@ import { findMember, type MemberRow } from "./facts";
  *     removed only by withdrawing its consent (withdrawConsent), which records
  *     PRIVACY_CHOICES_SET like any other change of these choices;
  *   - the home state: written once, when joining starts (startMembership);
- *   - his languages and intent, for her filters: updateProfile, which records
- *     PROFILE_UPDATED;
+ *   - languages and intent (his, for her filters; hers, for her filters and
+ *     her stub): updateProfile, which records PROFILE_UPDATED;
  *   - the avoid list: every address is dated when it is added
  *     (addToAvoidList); clearing is recorded for him and refused to her while
  *     the list guards her open question (clearAvoidList, avoid.ts); a deleted
@@ -60,16 +62,10 @@ import { findMember, type MemberRow } from "./facts";
  *     changes, and the eLitmus address, claimed only while joining;
  *   - when a member finished joining: the "joined" record (completeJoining).
  *
- * apart.test.ts checks this list against the code. Three things are outside
- * it, and each can change, part way through an open question's life, whether
- * he is shown it or what its stub says:
+ * apart.test.ts checks this list against the code. One thing is outside it,
+ * and it can change, part way through an open question's life, whether he is
+ * shown it or what its stub says:
  *
- *   - her own languages, which her shared-language filter and her stub read:
- *     updateProfile records them as it records his, but eligibility.ts reads
- *     them from her row as it is now, not as it was when she posted (which
- *     filterFactsAt gives for her too);
- *   - his age, which her age range reads: it is worked out from his year of
- *     birth at the moment of each check, so it moves on at the new year;
  *   - the demo's reset of its evaluator personas (src/demo/evaluators.ts): it
  *     puts their ticks, employer, languages and intent back without a record,
  *     empties their avoid lists without recording a clearing, and deletes
@@ -160,6 +156,11 @@ export const PROFILE_UPDATED = "profile_updated";
  * drop a language and watch which question goes, and he has learnt the
  * languages she chose not to show. So her filters are applied to these as
  * they stood when the question reached him, like the choices above.
+ *
+ * Her own languages, which her shared-language filter and her stub read, are
+ * read from the same records, as they stood when she posted the question:
+ * read as they are now, a change to her profile would add her question to a
+ * man's list, take it away or change its stub at that moment.
  */
 export type FilterFacts = { languages: string[]; intent: Intent };
 

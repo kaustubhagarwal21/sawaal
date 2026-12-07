@@ -790,7 +790,7 @@ export const DECISIONS: Decision[] = [
     id: "auto-hide",
     title: `Software meets the ${TAKEDOWN_HOURS}-hour clock`,
     decision:
-      "A report of an intimate image, or of a fake or impersonating profile, hides the reported profile and photo at once, before any person has looked. A person then reviews it. If the report is upheld and came from someone who paid to say yes to the person reported, that fee is refunded.",
+      "A report of an intimate image, or of a fake or impersonating profile, can hide the reported profile and photo at once, before any person has looked. The grievance page lists when. A person then reviews it. If the report is upheld and came from someone who paid to say yes to the person reported, that fee is refunded.",
     why: `The rules have required action on such complaints within ${TAKEDOWN_HOURS} hours since February 2026. A company of about thirty people has nobody on shift at three in the morning, and I will not pretend a pilot hires night moderators. The cost is that a false report can hide an honest person until someone reviews it. I accept that: a hidden profile can be restored, and an image left up cannot be taken back.`,
     evidence: [EVIDENCE.takedownClock, EVIDENCE.elitmusSize],
     rejected: [

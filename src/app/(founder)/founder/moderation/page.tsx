@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { Suspense } from "react";
 
 import { ActionForm } from "@/components/ui/ActionForm";
@@ -6,7 +7,7 @@ import { Notice } from "@/components/ui/Marks";
 import { PageTitle, Sheet, Written } from "@/components/ui/Paper";
 import { SheetSkeleton } from "@/components/ui/Skeleton";
 import { SubmitButton } from "@/components/ui/SubmitButton";
-import { GRIEVANCE_DAYS, TAKEDOWN_HOURS } from "@/config/rules";
+import { GRIEVANCE_DAYS, REFUND_IF_SILENT_DAYS, TAKEDOWN_HOURS } from "@/config/rules";
 import { founderContext } from "@/server/context";
 import { listReports, type ReportLine } from "@/server/safety";
 
@@ -45,8 +46,13 @@ async function Queue() {
             Waiting for a decision
           </h2>
           <p className="pencil mt-1 max-w-[36rem]">
-            A report of an intimate image or of a fake profile must be acted on within {TAKEDOWN_HOURS} hours, and the
-            profile is hidden the moment it is filed. Every other report must be closed within {GRIEVANCE_DAYS} days.
+            A report of an intimate image or of a fake profile must be acted on within {TAKEDOWN_HOURS} hours. It hides
+            the profile the moment it is filed only in the cases the{" "}
+            <Link href="/legal/grievance" className="link">
+              grievance page
+            </Link>{" "}
+            lists, so each report below says whether a report is keeping the profile hidden now. Every other report
+            must be closed within {GRIEVANCE_DAYS} days.
           </p>
         </header>
         {waiting.length === 0 ? (
@@ -62,7 +68,8 @@ async function Queue() {
               A warning upholds the report as a suspension does. When an upheld report is about an introduction, the
               fee paid for it is returned only if the member reported is the one who introduced themselves. A
               suspension also returns the fee of every conversation it ends with someone who paid to talk to the
-              member.
+              member. If the member suspended is the one who paid, the fee still goes back once{" "}
+              {REFUND_IF_SILENT_DAYS} days have passed since the yes with nothing written by the asker.
             </p>
             <Sheet>
               <ul className="divide-y divide-rule">
@@ -115,11 +122,12 @@ function WaitingReport({ report }: { report: ReportLine }) {
       <p className="mt-2">
         About <span className="font-medium">{personOrGone(report.subjectName)}</span>, reported by{" "}
         {personOrGone(report.reporterName)}.{" "}
+        {/* Only the hide a report sets is known here: a suspended or paused member is out of view without it. */}
         {report.subjectId === null
           ? ""
           : report.subjectHidden
-            ? "Their profile is hidden at the moment."
-            : "Their profile is not hidden."}
+            ? "A report is keeping their profile hidden."
+            : "No report is keeping their profile hidden."}
       </p>
       {report.details === "" ? (
         <p className="pencil mt-2">No details were given.</p>

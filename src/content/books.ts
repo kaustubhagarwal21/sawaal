@@ -352,7 +352,7 @@ const COSTS_BEFORE_RESERVE: CostLine[] = [
     item: "Moderation cover",
     amountInr: 30_000,
     basis:
-      "Assumed: someone reads the queue every day of the pilot, a few hours a week; software already hides the most serious reports at once.",
+      "Assumed: someone reads the queue every day of the pilot, a few hours a week; on the most serious reports, software can already hide the profile at once, in the cases the grievance page lists.",
     source: null,
   },
   {
@@ -446,7 +446,7 @@ export const REVENUE_FACTORS: readonly RevenueFactor[] = [
     name: "Share kept after refunds",
     kind: "share",
     values: { pilot: KEPT_SHARE, firstYear: KEPT_SHARE },
-    basis: `Assumed. A fee goes back if the asker writes nothing for ${REFUND_IF_SILENT_DAYS} days after the yes, ends the introduction without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of the yes, deletes their account or is removed while the two are talking, or if the answerer's report about the asker is upheld.`,
+    basis: `Assumed. A fee goes back if the asker writes nothing for ${REFUND_IF_SILENT_DAYS} days after the yes, ends the introduction without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of the yes, deletes their account or is removed while the two are talking, or if the answerer's report about the asker is upheld or is still waiting for review when the asker deletes their account.`,
   },
   {
     id: "price",

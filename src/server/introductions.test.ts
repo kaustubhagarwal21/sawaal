@@ -1033,7 +1033,13 @@ describe("saying that you met", () => {
       const later = addHours(NOW, 1);
       const before = await whatImranSees(world, later);
       const pressed = await markMet(world.db, world.imran.id, world.introduction.id, later);
-      return { before, pressed, after: await whatImranSees(world, addHours(later, 1)) };
+      return {
+        before,
+        pressed,
+        after: await whatImranSees(world, addHours(later, 1)),
+        // The next morning his Readout counts the week's first meetings, his own word among them.
+        nextDay: await whatImranSees(world, addDays(later, 1)),
+      };
     });
     expect(strangers.pressed).toEqual({ ok: true });
     expect(hers).toEqual(strangers);

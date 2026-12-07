@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
@@ -23,7 +24,7 @@ import { typicalHoursToFirstAnswer } from "../first-answer";
 import {
   filtersInWords,
   firstAnswerSentence,
-  introductionRuleSentence,
+  introductionRuleParts,
   introductionsLeft,
   questionSettled,
   questionStatusLine,
@@ -78,6 +79,8 @@ async function QuestionSheet({ params }: { params: Promise<{ id: string }> }) {
     : null;
   const left = introductionsLeft(question);
   const undecided = undecidedCount(question.answers);
+  // In pieces, so that the words naming the terms can lead to them: nothing else on her screens does.
+  const rule = introductionRuleParts(question.introductionsUsed, question.introductionsAllowed);
 
   return (
     <>
@@ -100,7 +103,13 @@ async function QuestionSheet({ params }: { params: Promise<{ id: string }> }) {
         {hasAnswers ? (
           <>
             <p className="pencil border-b border-rule px-4 py-3 sm:px-6">
-              {introductionRuleSentence(question.introductionsUsed, question.introductionsAllowed)}
+              {rule.before}
+              {rule.terms === null ? null : (
+                <Link href="/legal/terms" className="link">
+                  {rule.terms}
+                </Link>
+              )}
+              {rule.after}
             </p>
             <ol className="divide-y divide-rule">
               {question.answers.map((answer) => (

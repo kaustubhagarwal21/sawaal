@@ -11,7 +11,7 @@ const NOW = new Date("2026-12-06T12:00:00Z");
 const [SHORTER, LONGER] = REPORT_PERIODS_DAYS;
 
 function period(introductions: number): MyPeriod {
-  return { written: 0, read: 0, profilesOpened: 0, followupsReceived: 0, introductions, saidYes: 0 };
+  return { written: 0, read: 0, followupsReceived: 0, introductions, saidYes: 0 };
 }
 
 function written(daysAgo: number, state: MyAnswer["state"]): Pick<MyAnswer, "createdAt" | "state"> {

@@ -24,6 +24,7 @@ import { addDays, addHours } from "@/lib/time";
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
 import { openQuestionsFor, whyCannotAnswer } from "./eligibility";
+import { updateProfile } from "./members";
 import {
   canPostQuestion,
   closeQuestion,
@@ -610,6 +611,24 @@ describe("the stub she previews", () => {
     expect(result.ok).toBe(true);
     const [seenByHim] = await openQuestionsFor(db, rohit.id, NOW);
     expect(seenByHim.stub).toBe(await stubPreview(db, ananya.id, true, NOW));
+  });
+
+  it("gives her languages as they were when she posted, for a question already asked, as his list does", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { languages: ["Hindi", "English"] });
+    const rohit = await makeAnswerer(db);
+    expect((await postQuestion(db, ananya.id, { ...FROM_A_CARD, showLanguagesInStub: true }, NOW)).ok).toBe(true);
+    const lines = { aboutWeekend: "Long walks.", aboutSurprise: "I can fix a bicycle.", aboutLookingFor: "Someone kind." };
+    const edit = { ...lines, roleTitle: "Engineer", showCollege: false, languages: ["English", "Tamil"] };
+    expect((await updateProfile(db, ananya.id, edit, addHours(NOW, 1))).ok).toBe(true);
+    const later = addHours(NOW, 2);
+
+    const [seenByHim] = await openQuestionsFor(db, rohit.id, later);
+    expect(seenByHim.stub).toBe("A woman, 24-27, in Bengaluru. Speaks Hindi and English.");
+    const [asked] = await myQuestions(db, ananya.id, later);
+    expect(await stubPreview(db, ananya.id, true, asked.openedAt)).toBe(seenByHim.stub);
+    // A question she has yet to post is described as she is now.
+    expect(await stubPreview(db, ananya.id, true, later)).toBe("A woman, 24-27, in Bengaluru. Speaks English and Tamil.");
   });
 });
 

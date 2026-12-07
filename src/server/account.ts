@@ -20,7 +20,7 @@ import {
 
 import { liveIntroductionAt } from "./lapses";
 import { recordEvent } from "./notices";
-import { REFUND_REASONS, refundIntroductionFee } from "./refunds";
+import { REFUND_REASONS, refundIntroductionFee, refundWhenAnswererEnds } from "./refunds";
 import { fail, type Result } from "./result";
 import { introductionNamesHer, subjectRefFor, tellIntroductionEnded } from "./safety";
 import { writeTombstone } from "./tombstones";
@@ -313,6 +313,15 @@ export const REFUND_FOR_A_REPORT_WAITING = "Your report about this introduction 
  *     the man who paid it reported her in it and the report is still waiting
  *     for review. Upholding the report would have returned it, but once the
  *     introduction is gone the review can no longer find the fee;
+ *   - when the man who paid is the one leaving, his fee for a conversation
+ *     still open goes back only if her silence had already earned it back
+ *     (`refundWhenAnswererEnds`), as when he closes it. Leaving is his own
+ *     choice, but it must not cost him a refund he was owed, and once the
+ *     introduction is gone the job that pays such refunds can no longer find it.
+ *     A report he made about her in it that is still waiting returns nothing:
+ *     paying on a report nobody has upheld would let anyone buy a fee back
+ *     with a report and a deletion, so leaving gives up a refund that only a
+ *     later review could have given;
  *   - the people she was introduced to keep their own history of fees: if
  *     one of them used his free first introduction or his waiver on her, his
  *     member row now says so, as the introduction that showed it is going;
@@ -357,13 +366,19 @@ export async function deleteMyAccount(
         answererId: introductions.answererId,
         status: introductions.status,
         feeBasis: introductions.feeBasis,
+        respondedAt: introductions.respondedAt,
       })
       .from(introductions)
       .where(and(or(eq(introductions.askerId, userId), eq(introductions.answererId, userId)), liveIntroductionAt(now)))
       .for("update");
     for (const introduction of live) {
-      if (introduction.askerId === userId && introduction.status === "open" && introduction.feeBasis === "paid") {
-        await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
+      if (introduction.askerId === userId) {
+        if (introduction.status === "open" && introduction.feeBasis === "paid") {
+          await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
+        }
+      } else {
+        const refundReason = await refundWhenAnswererEnds(tx, introduction, now);
+        if (refundReason !== null) await refundIntroductionFee(tx, introduction.id, refundReason, now);
       }
     }
     // Only an order still paid is ever touched, so a fee returned above (or
@@ -388,7 +403,9 @@ export async function deleteMyAccount(
   if (!outcome.deleted) return fail("not_found", "We could not find that account.");
 
   for (const other of outcome.others) await tellIntroductionEnded(db, other, now);
-  // Counted for the founder's page, with nothing that says whose account it was.
+  // A line in the event log, with nothing that says whose account it was. No
+  // figure is counted from it and nothing reads it back: it is kept only as
+  // part of the record of how the service has been used.
   await recordEvent(db, { type: "account_deleted", now });
   return { ok: true, deleted: true };
 }

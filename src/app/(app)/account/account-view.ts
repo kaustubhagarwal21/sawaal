@@ -5,13 +5,12 @@ import {
   INTRODUCTION_FEE_INR,
   NO_RESPONSE_LOCKOUT_DAYS,
   QUESTION_OPEN_DAYS,
-  REFUND_IF_SILENT_DAYS,
-  REFUND_IF_WITHDRAWN_HOURS,
   RESPONSE_WINDOW_HOURS,
   UNREAD_RETURN_DAYS,
   WAIVER_YEAR_DAYS,
   WAIVERS_PER_YEAR,
 } from "@/config/rules";
+import { refundCases } from "@/lib/fee-rule";
 import type { ConsentItemId, CurrentConsent } from "@/server/consents";
 import type { Fee, OrderLine } from "@/server/payments";
 
@@ -196,13 +195,14 @@ function howOften(times: number): string {
   return `${times} times`;
 }
 
-/** The one charge in the product and every case in which it comes back, as the terms list them. */
+/**
+ * The one charge in the product and every case in which it comes back, as the terms list them. The cases are
+ * the ones read under a paid conversation (refundCases), so that the two pages cannot list different cases.
+ */
 export function feeRule(): string {
   return (
-    `The one charge is Rs ${INTRODUCTION_FEE_INR}, when you say yes to an introduction. It comes back by itself ` +
-    `if the other person writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes, ends the introduction ` +
-    `without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, deletes their account or is removed ` +
-    "while you are talking, or if your report about them in that introduction is upheld."
+    `The one charge is Rs ${INTRODUCTION_FEE_INR}, when you say yes to an introduction. ` +
+    `It comes back by itself if ${refundCases("the other person")}.`
   );
 }
 

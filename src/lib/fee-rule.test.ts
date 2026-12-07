@@ -11,7 +11,8 @@ describe("the cases in which the fee comes back by itself", () => {
     expect(cases).toBe(
       `Meera writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes, ends the introduction without writing ` +
         `or within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, deletes their account or is removed while you are ` +
-        "talking, or if your report about them in this introduction is upheld",
+        "talking, or if your report about them in this introduction is upheld or is still waiting for review when " +
+        "they delete their account",
     );
     expect(cases).not.toMatch(/[!—]/);
   });

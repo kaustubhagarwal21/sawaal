@@ -278,12 +278,15 @@ describe("payments", () => {
   it("states the one charge and every way it comes back, as the terms list them, from the rules", () => {
     const rule = feeRule();
     expect(rule).toContain(`Rs ${INTRODUCTION_FEE_INR}`);
-    // The five cases in the terms: silence, ending without writing, ending soon, leaving or removal, an upheld report.
+    // The five cases in the terms: silence, ending without writing, ending soon, leaving or removal, and a report
+    // that is upheld or is still waiting for review when the other person deletes their account.
     expect(rule).toContain(`writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes`);
     expect(rule).toContain("ends the introduction without writing");
     expect(rule).toContain(`within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes`);
     expect(rule).toContain("deletes their account or is removed while you are talking");
-    expect(rule).toContain("your report about them in that introduction is upheld");
+    expect(rule).toContain(
+      "your report about them in that introduction is upheld or is still waiting for review when they delete their account.",
+    );
     expectHouseStyle(rule);
   });
 

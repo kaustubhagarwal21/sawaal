@@ -13,13 +13,16 @@ import { notify } from "./notices";
 /**
  * Gives back whatever was paid for one introduction.
  *
- * Money is returned in the situations the terms list, all of which the member
- * is told about before paying: she never replies after his yes, she ends the
- * introduction without having written since his yes or soon after it, she
- * deletes her account or is removed by the service while they are talking,
- * or his report about her is upheld. In a live service the refund would go
- * back to the original payment method through the payment provider; here the
- * order is marked refunded.
+ * Money is returned in the five situations the terms list, all of which the
+ * member is told about before paying: she sends no message within
+ * `REFUND_IF_SILENT_DAYS` days of his yes; she ends the introduction without
+ * having written since his yes; she ends it within `REFUND_IF_WITHDRAWN_HOURS`
+ * hours of his yes, whatever was said; she deletes her account or is removed
+ * by the service while they are talking; or a report he made about her in
+ * that introduction is upheld, or is still waiting for review when she
+ * deletes her account. In a live service the refund would go back to the
+ * original payment method through the payment provider; here the order is
+ * marked refunded.
  *
  * Returns the number of rupees refunded (0 if nothing had been paid).
  */
@@ -64,8 +67,8 @@ export const REFUND_REASONS = {
   endedSoon: `The introduction ended within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
   /**
    * Nothing came from her for the set number of days after his yes. Given
-   * while the conversation is still open, and also when he ended it himself
-   * once those days had run out.
+   * while the conversation is still open, and also when it ended on his side
+   * once those days had run out (`refundWhenAnswererEnds`).
    */
   silentForDays: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
   /**
@@ -141,15 +144,17 @@ export async function refundWhenAskerEnds(
 }
 
 /**
- * Whether the fee he paid goes back now that he is ending an open
- * introduction himself, and the reason he is given. Null when it stays paid.
+ * Whether the fee he paid goes back now that an open introduction is ending
+ * on his side, and the reason he is given. Null when it stays paid. His side
+ * means he closes it, blocks her or deletes his account, or the service
+ * suspends him.
  *
- * Ending it is his own choice, so as a rule nothing goes back. The exception
- * is a refund he was already owed: once `REFUND_IF_SILENT_DAYS` have passed
- * since his yes with no word from her, the fee is his again. The job that
- * pays that refund (`settleRefunds`) runs only now and then, and pressing
- * Close before it runs must not cost him the money. Before that moment his
- * own ending earns nothing, as before.
+ * Each of these comes from his own choice or his own conduct, so as a rule
+ * nothing goes back. The exception is a refund he was already owed: once
+ * `REFUND_IF_SILENT_DAYS` have passed since his yes with no word from her,
+ * the fee is his again. The job that pays that refund (`settleRefunds`) runs
+ * only now and then, and an ending that comes before it runs must not cost
+ * him the money. Before that moment an ending on his side earns nothing.
  *
  * Pass the introduction as read under a lock, inside the transaction that
  * ends it, as for `refundWhenAskerEnds`.

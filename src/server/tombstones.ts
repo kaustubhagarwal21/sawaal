@@ -1,12 +1,12 @@
 import "server-only";
 
-import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
 
-import { AUTO_HIDE_CATEGORIES } from "@/config/options";
 import type { Db } from "@/db";
 import { blocks, elitmusDirectory, introductions, members, reports, tombstoneBlocks, tombstones } from "@/db/schema";
 
 import { unsettledLockoutUntil } from "./lapses";
+import { hiddenByAWaitingReport } from "./safety";
 
 /**
  * Leaving and coming back.
@@ -130,11 +130,15 @@ export async function writeTombstone(tx: Db, userId: string, subjectRef: string,
  * Hands what a deleted account left behind to the new account that has just
  * claimed the same record. Call it in the same transaction as the claim.
  *
- * Reports about the old account follow the person, and a serious one still
- * waiting hides the new profile until it is reviewed, as it would have hidden
- * the old one. Blocks are put back between the two accounts that now stand
- * for the two people, including blocks with someone who has also left and
- * since come back; a block with someone who is still away waits for them.
+ * Reports about the old account follow the person. The new profile is hidden
+ * by the rule every review applies (`hiddenByAWaitingReport` in safety.ts):
+ * only while a report that hid the old one at once is still waiting. A
+ * waiting report that hid nobody when it was filed hides nobody now either,
+ * whatever its kind, or leaving and coming back would hide a person on a
+ * reporter's word after all. Blocks are put back between the two accounts
+ * that now stand for the two people, including blocks with someone who has
+ * also left and since come back; a block with someone who is still away
+ * waits for them.
  */
 export async function inheritTombstone(tx: Db, userId: string, candidateId: string, now: Date): Promise<void> {
   const [tombstone] = await tx.select().from(tombstones).where(eq(tombstones.candidateId, candidateId)).limit(1);
@@ -143,24 +147,15 @@ export async function inheritTombstone(tx: Db, userId: string, candidateId: stri
       .update(reports)
       .set({ subjectId: userId })
       .where(and(isNull(reports.subjectId), eq(reports.subjectRef, tombstone.subjectRef)));
-    const waiting = await tx
-      .select({ id: reports.id })
-      .from(reports)
-      .where(
-        and(
-          eq(reports.subjectId, userId),
-          ne(reports.status, "resolved"),
-          inArray(reports.category, [...AUTO_HIDE_CATEGORIES]),
-        ),
-      )
-      .limit(1);
+    // Read only once the reports name the new account.
+    const hidden = await hiddenByAWaitingReport(tx, userId);
     await tx
       .update(members)
       .set({
         firstFreeUsedAt: tombstone.firstFreeUsedAt,
         waiverUsedAt: tombstone.waiverUsedAt,
         lockedOutUntil: tombstone.lockedOutUntil && tombstone.lockedOutUntil > now ? tombstone.lockedOutUntil : null,
-        ...(waiting.length > 0 ? { hiddenPendingReview: true, lastOutOfViewAt: now } : {}),
+        ...(hidden ? { hiddenPendingReview: true, lastOutOfViewAt: now } : {}),
       })
       .where(eq(members.userId, userId));
     // Everything in it now lives on the new account, which a later deletion would write down afresh.

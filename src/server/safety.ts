@@ -23,7 +23,7 @@ import { addDays, addHours } from "@/lib/time";
 
 import { isLiveAt, liveIntroductionAt } from "./lapses";
 import { notify, recordEvent } from "./notices";
-import { REFUND_REASONS, refundIntroductionFee, refundWhenAskerEnds } from "./refunds";
+import { REFUND_REASONS, refundIntroductionFee, refundWhenAnswererEnds, refundWhenAskerEnds } from "./refunds";
 import { fail, type Result } from "./result";
 import { outOfHerHands } from "./visibility";
 
@@ -32,8 +32,9 @@ import { outOfHerHands } from "./visibility";
  *
  * A block is private and immediate: the two people can never see each other
  * again and nobody is told why. A report goes to a person for review, and the
- * most serious kinds hide the reported profile at once, before anyone has
- * looked, because the law allows two hours and nobody is awake at 3 am.
+ * most serious kinds can hide the reported profile at once, before anyone has
+ * looked, because the law allows two hours and nobody is awake at 3 am
+ * (`fileReport` decides when, and the grievance page lists the cases).
  */
 
 /** How much a member may write when describing what happened; the value lives in the rules. */
@@ -99,7 +100,9 @@ export type BlockError = "cannot_block_self" | "not_found";
  * When she blocks someone who had said yes to her and paid, the refund rule
  * of a withdrawal applies (`refundWhenAskerEnds`): a block is one more way of
  * ending it, and must not be a way to keep his fee. When he blocks her, he
- * chose to end it, and nothing goes back.
+ * chose to end it, and nothing goes back, unless her silence had already
+ * earned him the fee back (`refundWhenAnswererEnds`), as when he closes it: a
+ * refund he was owed is paid here rather than lost.
  *
  * The blocked person is told only that the introduction has ended, and a
  * refund, if any, gives the same reasons as after a withdrawal or a close.
@@ -128,7 +131,10 @@ export async function blockMember(
       .where(and(introductionBetween(blockerId, blockedId), liveIntroductionAt(now)))
       .for("update");
     for (const introduction of live) {
-      const refundReason = introduction.askerId === blockerId ? await refundWhenAskerEnds(tx, introduction, now) : null;
+      const refundReason =
+        introduction.askerId === blockerId
+          ? await refundWhenAskerEnds(tx, introduction, now)
+          : await refundWhenAnswererEnds(tx, introduction, now);
       await tx
         .update(introductions)
         .set({ status: "closed", endedAt: now, endedBy: blockerId, endReason: "blocked" })
@@ -739,9 +745,15 @@ function isReportAction(value: string): value is ReportAction {
  * Money. A warning or a suspension upholds the report, and an upheld report
  * returns the fee of the introduction it was about, but only when the person
  * reported is the one who introduced herself: then the one who paid is not
- * the one at fault. A member who is reported and paid gets nothing back. A
- * suspension also returns the fee of every other conversation it ends with
- * someone who paid to talk to the suspended member. All of it is written in
+ * the one at fault. A member who is reported and paid gets nothing back for
+ * the report. A suspension also returns the fee of every other conversation
+ * it ends with someone who paid to talk to the suspended member. When the
+ * member suspended is the one who paid, the ending returns nothing, as when
+ * he closes it himself, with the same one exception: a refund her silence had
+ * already earned him (`refundWhenAnswererEnds`) is paid here. It was owed
+ * before the decision, and the job that pays such refunds (`settleRefunds`)
+ * never looks at a conversation the service ended, so it would otherwise
+ * depend on whether that job happened to run first. All of it is written in
  * the same transaction as the decision, so a decision can never stand with
  * its refunds missing.
  *
@@ -798,7 +810,14 @@ export async function resolveReport(
     if (action === "suspended") {
       // Introductions first, then the member, the same order the lapse job uses, so the two never wait on each other.
       const live = await tx
-        .select({ id: introductions.id, askerId: introductions.askerId, answererId: introductions.answererId })
+        .select({
+          id: introductions.id,
+          askerId: introductions.askerId,
+          answererId: introductions.answererId,
+          status: introductions.status,
+          feeBasis: introductions.feeBasis,
+          respondedAt: introductions.respondedAt,
+        })
         .from(introductions)
         .where(
           and(
@@ -812,13 +831,18 @@ export async function resolveReport(
         .set({ status: "suspended", lastOutOfViewAt: wentOutOfViewAt(now) })
         .where(eq(members.userId, subjectId));
       for (const introduction of live) {
+        // Decided from the row as it was held, before it is closed.
+        const refundReason =
+          introduction.askerId === subjectId
+            ? REFUND_REASONS.endedEarly
+            : await refundWhenAnswererEnds(tx, introduction, now);
         // Ended by neither of the two people, so `endedBy` stays empty.
         await tx
           .update(introductions)
           .set({ status: "closed", endedAt: now, endedBy: null, endReason: "member_suspended" })
           .where(eq(introductions.id, introduction.id));
-        if (introduction.askerId === subjectId) {
-          refundedInr += await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
+        if (refundReason !== null) {
+          refundedInr += await refundIntroductionFee(tx, introduction.id, refundReason, now);
         }
       }
       ended = live;

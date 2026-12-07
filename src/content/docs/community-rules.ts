@@ -11,7 +11,7 @@ import { listInWords } from "@/lib/stub";
 
 import { DOCS_UPDATED, OPERATOR, type Doc } from "./types";
 
-/** The report categories that hide a profile at once, in the words the report form uses. */
+/** The report categories that can hide a profile at once, in the words the report form uses. */
 const AUTO_HIDE_LABELS = listInWords(AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY_LABELS[category]}"`));
 
 /**
@@ -59,7 +59,7 @@ export const COMMUNITY_RULES_DOC: Doc = {
     {
       heading: "What gets a profile hidden",
       paragraphs: [
-        `Reports of these kinds hide the reported profile and photo at once, before any person has reviewed it: ${AUTO_HIDE_LABELS}. A person then looks, and either restores the profile or acts.`,
+        `Reports of these kinds can hide the reported profile and photo at once, before any person has reviewed it: ${AUTO_HIDE_LABELS}. The grievance page lists when they do. A person then looks, and either restores the profile or acts.`,
         "A profile is also hidden from everyone while it is paused. That happens if you withdraw a consent the service cannot run without.",
       ],
     },

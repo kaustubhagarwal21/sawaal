@@ -42,20 +42,20 @@ const HIDES_AT_ONCE = AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY
 /**
  * What the report form says before anyone sends a report. It names every case
  * in which a report of a serious kind hides nobody (`fileReport` and
- * `reportByAnswer` in src/server/safety.ts): a second report about someone
- * one of the reporter's own reports already hid; a reporter whose own profile
- * is paused or hidden; and the person who asked a question the reporter
- * answered, unless she introduced herself through that answer and the
- * introduction is still going or he replied to it. The words are the same for
- * every member and on every page, so the form never promises more than the
- * server does, and says nothing about the person being reported.
+ * `reportByAnswer` in src/server/safety.ts): a second report from the same
+ * account about someone one of its reports already hid; a reporter whose own
+ * profile is paused or hidden; and a report sent from the page of an
+ * introduction she made through his answer, unless that introduction is still
+ * going or he replied to it. The words are the same for every member and on
+ * every page, so the form never promises more than the server does, and says
+ * nothing about the person being reported.
  */
 export const REPORT_FORM_NOTE =
   "A person reads every report, and the person you report is not told who sent it. " +
   `A report of ${HIDES_AT_ONCE} hides their profile from everyone at once, until it has been reviewed. ` +
-  "It does so once for each person you report, and not while your own profile is paused or hidden. " +
-  "If you answered their question, it does so only after they introduced themselves to you through that answer, " +
-  "while that introduction lasts or once you have replied to it.";
+  "It does so once for each person you report from this account, and not while your own profile is paused or hidden. " +
+  "If you send it from the page of an introduction they made through your answer to their question, it does so " +
+  "only while that introduction lasts or once you have replied to it.";
 
 /**
  * What the reporter reads once a report is filed. It says the profile is

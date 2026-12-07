@@ -169,8 +169,13 @@ export async function chargeIntroductionFee(
  * goes back, with one exception: if he ended it at or after the moment her
  * silence had earned him the fee back (`silentRefundDueAt`), that refund was
  * already owed, and ending the conversation before this job ran must not
- * lose it. His close pays it at once (`refundWhenAnswererEnds`); a block of
- * his does not, so it is found here.
+ * lose it. His close and his block pay it at once (`refundWhenAnswererEnds`);
+ * finding it here as well means none is ever missed. Deleting his account
+ * pays it at once too (`deleteMyAccount`), and must, because the introduction
+ * goes with his account and this job could not find it afterwards. So does
+ * his suspension (`resolveReport`), and it must as well: a conversation the
+ * service ended names neither of the two as having ended it, and this job
+ * never looks at it.
  *
  * Returns how many introductions were refunded. The demo clock calls this.
  */

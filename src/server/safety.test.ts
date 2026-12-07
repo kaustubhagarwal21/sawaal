@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { REPORT_FORM_NOTE, reportFiledSentence } from "@/components/safety/sentences";
 import { AUTO_HIDE_CATEGORIES, INTRODUCTION_STATUSES, REPORT_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
-import { GRIEVANCE_DAYS, INTRODUCTION_FEE_INR, RESPONSE_WINDOW_HOURS, TAKEDOWN_HOURS } from "@/config/rules";
+import { GRIEVANCE_DAYS, INTRODUCTION_FEE_INR, REFUND_IF_SILENT_DAYS, RESPONSE_WINDOW_HOURS, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
 import { blocks, events, introductions, members, messages, orders, outbox, reports, tombstones, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
@@ -14,6 +14,7 @@ import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestio
 import { createTestDb } from "../../test/test-db";
 import { inBothWorlds, nameRow, normalise, twoWorlds, whatImranSees, type World } from "../../test/two-worlds";
 import { standingFromOffers, unsettledLockoutUntil } from "./lapses";
+import { settleRefunds } from "./payments";
 import { REFUND_REASONS } from "./refunds";
 import {
   REPORT_DETAILS_MAX_CHARS,
@@ -151,7 +152,7 @@ describe("blocking", () => {
     expect(`${refundNotice?.subject} ${refundNotice?.body}`.toLowerCase()).not.toContain("block");
   });
 
-  it("keeps his fee when he is the one who blocks, or when she had written and the day had passed", async () => {
+  it("keeps his fee when he is the one who blocks soon after his yes, or when she had written and the day had passed", async () => {
     for (const who of ["he blocks", "she wrote"] as const) {
       const { db, ananya, rohit, introduction } = await introduced();
       await db
@@ -166,6 +167,49 @@ describe("blocking", () => {
         await blockMember(db, rohit.id, ananya.id, addHours(NOW, 1));
       }
       expect((await db.select().from(orders))[0].status, who).toBe("paid");
+    }
+  });
+
+  /** He said yes at NOW and paid. Her opening line came before his yes; `herReplyAt` adds a message from her after it. */
+  async function paidYes(herReplyAt?: Date) {
+    const { db, ananya, rohit, introduction } = await introduced();
+    await db.update(introductions).set({ feeBasis: "paid", respondedAt: NOW }).where(eq(introductions.id, introduction.id));
+    await paidBy(db, rohit.id, introduction.id);
+    await db.insert(messages).values({ introductionId: introduction.id, senderId: ananya.id, body: "I liked your answer.", createdAt: addHours(NOW, -5) });
+    if (herReplyAt) {
+      await db.insert(messages).values({ introductionId: introduction.id, senderId: ananya.id, body: "Hello.", createdAt: herReplyAt });
+    }
+    return { db, ananya, rohit };
+  }
+
+  it(`returns his fee at once, and once only, when he blocks her ${REFUND_IF_SILENT_DAYS} days after his yes with no word from her`, async () => {
+    const { db, ananya, rohit } = await paidYes();
+    const due = addDays(NOW, REFUND_IF_SILENT_DAYS);
+
+    expect(await blockMember(db, rohit.id, ananya.id, due)).toEqual({ ok: true, introductionsEnded: 1 });
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.silentForDays });
+    expect(order.refundedAt?.getTime()).toBe(due.getTime());
+    // The job that pays such refunds finds nothing left to pay.
+    expect(await settleRefunds(db, addDays(due, 1))).toBe(0);
+    const refunds = (await noticesFor(db, rohit.id)).filter((notice) => notice.subject.includes("refunded"));
+    expect(refunds).toHaveLength(1);
+  });
+
+  it("returns nothing when he blocks her a day before those days are up, or after she wrote since his yes", async () => {
+    const cases = [
+      { why: "a day early", herReplyAt: undefined, blockAt: addDays(NOW, REFUND_IF_SILENT_DAYS - 1) },
+      { why: "she wrote", herReplyAt: addDays(NOW, 1), blockAt: addDays(NOW, REFUND_IF_SILENT_DAYS) },
+    ];
+    for (const { why, herReplyAt, blockAt } of cases) {
+      const { db, ananya, rohit } = await paidYes(herReplyAt);
+
+      expect(await blockMember(db, rohit.id, ananya.id, blockAt), why).toEqual({ ok: true, introductionsEnded: 1 });
+
+      expect((await db.select().from(orders))[0], why).toMatchObject({ status: "paid", refundedAt: null });
+      expect(await settleRefunds(db, addDays(blockAt, 30)), why).toBe(0);
+      expect((await db.select().from(orders))[0].status, why).toBe("paid");
     }
   });
 
@@ -1151,7 +1195,7 @@ describe("deciding on a report", () => {
     expect((await introductionRow(db, introduction.id)).status).toBe("open");
   });
 
-  it.each(["warned", "suspended"] as const)("%s: never returns a fee to the member reported, though he paid", async (action) => {
+  it.each(["warned", "suspended"] as const)("%s: never returns a fee to the member reported because of the report, though he paid", async (action) => {
     const { db, ananya, rohit, introduction } = await introduced();
     const founder = await makeFounder(db);
     await paidBy(db, rohit.id, introduction.id);
@@ -1166,6 +1210,66 @@ describe("deciding on a report", () => {
 
     expect(await resolveReport(db, founder.id, filed.reportId, action, LATER)).toMatchObject({ ok: true, refundedInr: 0 });
     expect((await db.select().from(orders))[0].status).toBe("paid");
+  });
+
+  /**
+   * Rohit said yes to Ananya at NOW and paid. Her opening line came before his
+   * yes; `herReplyAt` adds a word from her after it. An hour after his yes she
+   * reported him in that introduction.
+   */
+  async function sheReportedHimAfterHisPaidYes(herReplyAt?: Date) {
+    const { db, ananya, rohit, introduction } = await introduced();
+    const founder = await makeFounder(db);
+    await db.update(introductions).set({ feeBasis: "paid", respondedAt: NOW }).where(eq(introductions.id, introduction.id));
+    await paidBy(db, rohit.id, introduction.id);
+    await db.insert(messages).values({ introductionId: introduction.id, senderId: ananya.id, body: "I liked your answer.", createdAt: addHours(NOW, -5) });
+    if (herReplyAt) {
+      await db.insert(messages).values({ introductionId: introduction.id, senderId: ananya.id, body: "Hello.", createdAt: herReplyAt });
+    }
+    const filed = await reportMember(
+      db,
+      ananya.id,
+      { subjectId: rohit.id, introductionId: introduction.id, category: "harassment", details: "" },
+      addHours(NOW, 1),
+    );
+    if (!filed.ok) throw new Error("the report should have been accepted");
+    return { db, founder, rohit, reportId: filed.reportId };
+  }
+
+  it(`suspended: still pays him at once, and once only, a refund her silence had earned him ${REFUND_IF_SILENT_DAYS} days after his yes`, async () => {
+    const { db, founder, rohit, reportId } = await sheReportedHimAfterHisPaidYes();
+    const due = addDays(NOW, REFUND_IF_SILENT_DAYS);
+
+    expect(await resolveReport(db, founder.id, reportId, "suspended", due)).toEqual({
+      ok: true,
+      reportId,
+      action: "suspended",
+      refundedInr: INTRODUCTION_FEE_INR,
+    });
+
+    // The same refund, for the same reason, that the job would have paid had it run before the decision.
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.silentForDays });
+    expect(order.refundedAt?.getTime()).toBe(due.getTime());
+    expect(await settleRefunds(db, addDays(due, 1))).toBe(0);
+    const refunds = (await noticesFor(db, rohit.id)).filter((notice) => notice.subject.includes("refunded"));
+    expect(refunds).toHaveLength(1);
+  });
+
+  it("suspended: returns him nothing a day before those days are up, or after she wrote since his yes, and the job finds nothing later", async () => {
+    const cases = [
+      { why: "a day early", herReplyAt: undefined, decideAt: addDays(NOW, REFUND_IF_SILENT_DAYS - 1) },
+      { why: "she wrote", herReplyAt: addDays(NOW, 1), decideAt: addDays(NOW, REFUND_IF_SILENT_DAYS) },
+    ];
+    for (const { why, herReplyAt, decideAt } of cases) {
+      const { db, founder, reportId } = await sheReportedHimAfterHisPaidYes(herReplyAt);
+
+      expect(await resolveReport(db, founder.id, reportId, "suspended", decideAt), why).toMatchObject({ ok: true, refundedInr: 0 });
+
+      expect((await db.select().from(orders))[0], why).toMatchObject({ status: "paid", refundedAt: null });
+      expect(await settleRefunds(db, addDays(decideAt, 30)), why).toBe(0);
+      expect((await db.select().from(orders))[0].status, why).toBe("paid");
+    }
   });
 
   it("suspended after the member deleted the account: notes the suspension on what the account left behind", async () => {
@@ -1284,13 +1388,17 @@ describe("the date a member went out of view, which a lapse is judged by", () =>
 describe("what the report form says before anyone sends a report", () => {
   it("names both kinds that hide a profile at once, and every case in which they hide nobody", () => {
     for (const category of AUTO_HIDE_CATEGORIES) expect(REPORT_FORM_NOTE).toContain(REPORT_CATEGORY_LABELS[category]);
-    // A reporter's second report about someone one of theirs already hid (`mayHideOnTheirWord`).
-    expect(REPORT_FORM_NOTE).toContain("once for each person you report");
+    // A second report from the same account about someone one of its reports already hid (`mayHideOnTheirWord`).
+    expect(REPORT_FORM_NOTE).toContain("once for each person you report from this account");
     // A reporter who is paused or hidden themselves.
     expect(REPORT_FORM_NOTE).toContain("your own profile is paused or hidden");
-    // Through an answer, someone his screens do not name through it (`reportByAnswer`).
-    expect(REPORT_FORM_NOTE).toContain("only after they introduced themselves to you through that answer");
+    // Sent from the page of an introduction she made through his answer (`reportByAnswer`). Elsewhere, such
+    // as from her answer on a question he asked, a report about her can hide her whatever he answered.
+    expect(REPORT_FORM_NOTE).toContain(
+      "If you send it from the page of an introduction they made through your answer to their question",
+    );
     expect(REPORT_FORM_NOTE).toContain("while that introduction lasts or once you have replied to it");
+    expect(REPORT_FORM_NOTE).not.toContain("If you answered their question");
   });
 
   it("is written in plain words, with no dash or exclamation mark", () => {

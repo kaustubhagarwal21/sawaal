@@ -28,7 +28,11 @@ import { answersLeftThisWeek } from "./places";
  *
  * The avoid list and the small-world rule are applied as each person's
  * choices stood when the question reached them (src/server/apart.ts), so that
- * changing a choice can never make an open question appear or disappear.
+ * changing a choice can never make an open question appear or disappear. Her
+ * filters are applied the same way: to his languages and intent as they were
+ * when the question reached him, to her languages as they were when she
+ * posted it (which her stub also gives), and to his age in the year she
+ * posted it.
  *
  * There is no list of people anywhere in the product. A question reaches an
  * answerer only through the functions below, so these checks are also what
@@ -92,6 +96,9 @@ export function filtersOf(question: QuestionRow): WhoMayAnswer {
  * for a question already asked. Her age band must not change while the
  * question is open, or the day it changed (a new year, with ages counted
  * from the year of birth) would tell her answerers something more about her.
+ * Her languages are read as they were then as well: `openQuestionsFor`
+ * passes her row as she was when she posted, and `stubAsPosted` does the
+ * same for her own page.
  */
 export function stubFor(asker: MemberRow, showLanguages: boolean, at: Date): string {
   return describeAsker({
@@ -121,22 +128,53 @@ function canBeAnswered(asker: MemberRow): boolean {
  * The part of the rule that needs no database: both people's standing, the two
  * being right for each other, and her filters. The small-world rule is left
  * to the judge in apart.ts, which knows when each choice was made.
+ *
+ * Ages are worked out at `postedAt`, the moment the question was (or is being)
+ * posted. Ages come from the year of birth, so worked out at each check his
+ * would move on at the new year and carry him into or out of her age range
+ * while her question is open.
  */
-function fitsHerFilters(answerer: MemberRow, asker: MemberRow, filters: WhoMayAnswer, now: Date): boolean {
+function fitsHerFilters(answerer: MemberRow, asker: MemberRow, filters: WhoMayAnswer, postedAt: Date): boolean {
   return (
     hasAPlace(answerer) &&
     canBeAnswered(asker) &&
-    whyOutsideFilters(factsFromRow(answerer, now), factsFromRow(asker, now), filters) === null
+    whyOutsideFilters(factsFromRow(answerer, postedAt), factsFromRow(asker, postedAt), filters) === null
   );
 }
 
 /**
- * His row with the languages and intent he had when an open question reached
- * him (apart.ts): her filters are applied to those, so that editing them
- * cannot show him which questions filter on them.
+ * A member's row with the languages and intent they had when an open question
+ * reached them (apart.ts). For him, her filters are applied to those, so that
+ * editing them cannot show him which questions filter on them. For her, they
+ * are what she had when she posted it: her shared-language filter and her
+ * stub read them, so that a change to her profile can neither add her
+ * question to his list nor take it away, nor change its stub, which would
+ * tell anyone who knows her and sees her profile change that it was hers.
  */
-function asTheQuestionFoundHim(answerer: MemberRow, then: FilterFacts | null): MemberRow {
-  return then === null ? answerer : { ...answerer, languages: then.languages, intent: then.intent };
+function asTheQuestionFoundHim(member: MemberRow, then: FilterFacts | null): MemberRow {
+  return then === null ? member : { ...member, languages: then.languages, intent: then.intent };
+}
+
+/**
+ * The stub of her question posted at `postedAt`, exactly as its answerers are
+ * shown it (`openQuestionsFor`), for her own page: with her languages as they
+ * were when she posted it, so that a later change to her profile cannot make
+ * her page say they were told something they were not. For a question not yet
+ * posted, pass the present moment: it describes her as she is now. Null if
+ * she has no profile.
+ */
+export async function stubAsPosted(
+  db: Db,
+  askerId: string,
+  showLanguages: boolean,
+  postedAt: Date,
+): Promise<string | null> {
+  const asker = await findMember(db, askerId);
+  const email = asker === null ? null : await emailOf(db, askerId);
+  if (asker === null || email === null) return null;
+  const keptApart = await loadKeptApart(db, [{ member: asker, email }], postedAt);
+  const asSheWas = asTheQuestionFoundHim(asker, keptApart.filterFactsAt(askerId, postedAt));
+  return stubFor(asSheWas, showLanguages, postedAt);
 }
 
 /** Everyone this member has blocked, and everyone who has blocked them. A block works in both directions. */
@@ -295,7 +333,8 @@ export async function whyCannotAnswer(
     question.openedAt,
   );
   const asHeWas = asTheQuestionFoundHim(answerer, keptApart.filterFactsAt(answererId, question.openedAt));
-  if (!fitsHerFilters(asHeWas, asker, filtersOf(question), now)) return "not_eligible";
+  const asSheWas = asTheQuestionFoundHim(asker, keptApart.filterFactsAt(asker.userId, question.openedAt));
+  if (!fitsHerFilters(asHeWas, asSheWas, filtersOf(question), question.openedAt)) return "not_eligible";
   if ((await blockedWith(db, answererId)).has(asker.userId)) return "not_eligible";
   if (keptApart.apart(asker.userId, answererId, question.openedAt)) return "not_eligible";
   if (keptApart.clearedSince(answererId, question.openedAt)) return "not_eligible";
@@ -394,7 +433,8 @@ export async function openQuestionsFor(db: Db, answererId: string, now: Date): P
     if (!isAcceptingAnswers(question, soFar, now)) continue;
     if (answeredByHim.has(question.id)) continue;
     const asHeWas = asTheQuestionFoundHim(answerer, keptApart.filterFactsAt(answererId, question.openedAt));
-    if (!fitsHerFilters(asHeWas, asker, filtersOf(question), now)) continue;
+    const asSheWas = asTheQuestionFoundHim(asker, keptApart.filterFactsAt(asker.userId, question.openedAt));
+    if (!fitsHerFilters(asHeWas, asSheWas, filtersOf(question), question.openedAt)) continue;
     if (blocked.has(asker.userId)) continue;
     if (keptApart.apart(asker.userId, answererId, question.openedAt)) continue;
     if (keptApart.clearedSince(answererId, question.openedAt)) continue;
@@ -404,7 +444,7 @@ export async function openQuestionsFor(db: Db, answererId: string, now: Date): P
       questionId: question.id,
       text: question.text,
       hint: findCard(question.cardId)?.hint ?? null,
-      stub: stubFor(asker, question.showLanguagesInStub, question.openedAt),
+      stub: stubFor(asSheWas, question.showLanguagesInStub, question.openedAt),
       answersSoFar: soFar,
       placesLeft: ANSWERS_PER_QUESTION - soFar,
       openedAt: question.openedAt,

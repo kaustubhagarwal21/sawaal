@@ -12,7 +12,7 @@ import { listInWords } from "@/lib/stub";
 
 import { DOCS_UPDATED, OPERATOR, type Doc } from "./types";
 
-/** The report categories that hide a profile at once, in the words the report form uses. */
+/** The report categories that can hide a profile at once, in the words the report form uses. */
 const AUTO_HIDE_LABELS = listInWords(AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY_LABELS[category]}"`));
 
 /**
@@ -76,13 +76,13 @@ export const SAFETY_DOC: Doc = {
         "Keep the evidence. Do not delete the conversation, and do not delete your account: in this prototype, deleting an account removes its conversations for both people. Take screenshots of the profile and the messages, and note dates, times and places. At least one High Court in India has decided a case between two dating-app users after reading their chats, so what was written matters.",
         "Go to the police. For anything that happened online (threats, a shared or threatened intimate image, impersonation, fraud) you can also complain on the National Cyber Crime Reporting Portal at cybercrime.gov.in. If you have lost money to online fraud, call its helpline, 1930, as soon as you can.",
         "As a secondary legal site summarised it for the research behind this page, sharing an intimate image beyond what was agreed to, stalking (including watching a woman's use of the internet), and cheating by pretending to be someone else are each offences under the Bharatiya Nyaya Sanhita. That summary was not checked against the official text, so take it as a pointer, not as advice.",
-        `Report it here too, under the category that fits. Reports of these kinds hide that person's profile at once: ${AUTO_HIDE_LABELS}.`,
+        `Report it here too, under the category that fits. Reports of these kinds can hide that person's profile at once: ${AUTO_HIDE_LABELS}. The grievance page lists when they do.`,
       ],
     },
     {
       heading: "What the service does when you report",
       paragraphs: [
-        `A report about an intimate image or about impersonation is acted on within ${TAKEDOWN_HOURS} hours: the profile is hidden by software straight away and a person then reviews it. Every complaint is closed within ${GRIEVANCE_DAYS} days.`,
+        `A report about an intimate image or about impersonation is acted on within ${TAKEDOWN_HOURS} hours. In the cases the grievance page lists, software hides the profile straight away, before a person reviews the report. Every complaint is closed within ${GRIEVANCE_DAYS} days.`,
         "After review the member can be warned or suspended. A suspended member sees nobody and is seen by nobody. If you paid for an introduction and your report about the other person in it is upheld, your fee is refunded.",
         "What is kept: the report, what you wrote, its time, and a hashed reference to the reported account. These stay even if that person deletes their account, so that leaving is not a way out of a review.",
         "What is not yet kept, said plainly: if either person deletes their account, the conversation between them is removed. A live service would freeze the conversation and the account's records the moment a serious report was made, and keep them for the police. This prototype does not do that yet.",

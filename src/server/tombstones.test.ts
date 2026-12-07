@@ -11,7 +11,7 @@ import { createTestDb } from "../../test/test-db";
 import { deleteMyAccount, exportMyData, KEPT_AFTER_DELETION } from "./account";
 import { feeFor } from "./payments";
 import { REFUND_REASONS } from "./refunds";
-import { blockMember, reportMember, resolveReport, subjectRefFor } from "./safety";
+import { blockMember, reportByAnswer, reportMember, resolveReport, subjectRefFor } from "./safety";
 import { demoCodeFor, importFromElitmus } from "./verification";
 
 /**
@@ -22,14 +22,15 @@ import { demoCodeFor, importFromElitmus } from "./verification";
 
 const ROHITS_RECORD = "7654321";
 const IMRANS_RECORD = "7000001";
+const ANANYAS_RECORD = "7100002";
 const FIELDS = ["import:name", "import:degree", "import:grad_year"];
 
 /** A record in the stand-in for eLitmus's candidate records, held by `claimedBy` if given. */
-async function record(db: Db, candidateId: string, email: string, claimedBy: string | null) {
+async function record(db: Db, candidateId: string, email: string, claimedBy: string | null, fullName = "Rohit Shetty") {
   await db.insert(elitmusDirectory).values({
     candidateId,
     email,
-    fullName: "Rohit Shetty",
+    fullName,
     college: "BMS College of Engineering",
     degree: "B.E. Mechanical",
     gradYear: 2019,
@@ -50,14 +51,19 @@ async function verifiedRohit() {
   return { db, ananya, rohit, imran, question, answer };
 }
 
+/** Who joins again: Rohit unless a test says otherwise. */
+type Rejoiner = Pick<typeof members.$inferInsert, "gender" | "seeking"> & { name: string };
+const ROHIT: Rejoiner = { name: "Rohit", gender: "man", seeking: "women" };
+const ANANYA: Rejoiner = { name: "Ananya", gender: "woman", seeking: "men" };
+
 /** A new account for the same person, part-way through joining, and its claim of the old record. */
-async function joinAgain(db: Db, candidateId: string, email: string, at: Date) {
-  const account = await makeAccount(db, { name: "Rohit", email: `again.${email}` });
+async function joinAgain(db: Db, candidateId: string, email: string, at: Date, who: Rejoiner = ROHIT) {
+  const account = await makeAccount(db, { name: who.name, email: `again.${email}` });
   await db.insert(members).values({
     userId: account.id,
     memberCode: `R-${candidateId}`,
-    gender: "man",
-    seeking: "women",
+    gender: who.gender,
+    seeking: who.seeking,
     birthYear: 2000,
     city: "bengaluru",
     homeState: "Karnataka",
@@ -217,7 +223,30 @@ describe("joining again with the same record", () => {
 
     const [report] = await db.select().from(reports).where(eq(reports.id, filed.reportId));
     expect(report.subjectId).toBe(account.id);
-    expect((await memberRow(db, account.id)).hiddenPendingReview).toBe(true);
+    // Hidden, and dated as every hide is.
+    expect(await memberRow(db, account.id)).toMatchObject({ hiddenPendingReview: true, lastOutOfViewAt: addDays(NOW, 1) });
+  });
+
+  it("does not hide the new profile for a serious report still waiting that hid nobody when it was filed", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya", email: "ananya@example.com" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    await record(db, ANANYAS_RECORD, "ananya@example.com", ananya.id, "Ananya Rao");
+    const question = await makeQuestion(db, ananya.id);
+    const answer = await makeAnswer(db, question.id, rohit.id, { readAt: NOW });
+    // She has not introduced herself through his answer, so his report is filed for review and hides nobody.
+    const filed = await reportByAnswer(db, rohit.id, answer.id, { category: "fake_or_impersonation", details: "" }, NOW);
+    if (!filed.ok || filed.hiddenNow) throw new Error("the report should have been filed without hiding her");
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+    await deleteMyAccount(db, ananya.id, addHours(NOW, 1));
+
+    const { account, claimed } = await joinAgain(db, ANANYAS_RECORD, "ananya@example.com", addDays(NOW, 1), ANANYA);
+    expect(claimed.ok).toBe(true);
+
+    // The report follows her and still waits for review, but it hides her now no more than it did then.
+    const [report] = await db.select().from(reports).where(eq(reports.id, filed.reportId));
+    expect(report).toMatchObject({ subjectId: account.id, status: "open" });
+    expect(await memberRow(db, account.id)).toMatchObject({ hiddenPendingReview: false, lastOutOfViewAt: null });
   });
 });
 

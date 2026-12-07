@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 
 import type { PGlite } from "@electric-sql/pglite";
-import { eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it, onTestFinished, vi, type Mock } from "vitest";
 
@@ -287,6 +287,56 @@ describe("the three lines about yourself", () => {
     await updateProfile(db, ananya.id, { ...LINES, roleTitle: "", showCollege: false }, NOW);
 
     expect(await memberRow(db, ananya.id)).toMatchObject({ languages: ["Hindi"], intent: "open", roleTitle: null });
+  });
+
+  it("writes nothing when the record of what it replaced cannot be written, so a change never stands without one", async () => {
+    const db = await testDb();
+    const ananya = await makeAsker(db, { ...LINES, languages: ["Hindi"], intent: "open" });
+    // The event log refuses this one kind of line, as a write that fails would.
+    await db.execute(sql`alter table events add constraint refuses_profile_records check (type <> 'profile_updated')`);
+    const before = await memberRow(db, ananya.id);
+
+    await expect(
+      updateProfile(
+        db,
+        ananya.id,
+        { ...LINES, aboutWeekend: "Something new.", roleTitle: "", showCollege: true, languages: ["Tamil"], intent: "marriage_soon" },
+        NOW,
+      ),
+    ).rejects.toThrow();
+
+    expect(await memberRow(db, ananya.id)).toEqual(before);
+  });
+
+  it("reads the member's row inside its own transaction, so two saves at once neither undo each other nor claim to replace the same languages", async () => {
+    // What this checks is the read inside the transaction: the in-memory test
+    // database runs one transaction at a time, so these two saves never truly
+    // overlap. The row lock (`for update` in updateProfile), which keeps them
+    // apart on PostgreSQL, where both could otherwise read the row before
+    // either writes, is not exercised here; it is checked by reading the code,
+    // or against a real PostgreSQL.
+    const db = await testDb();
+    const ananya = await makeAsker(db, { ...LINES, languages: ["Hindi"], intent: "open" });
+    const base = { ...LINES, roleTitle: "", showCollege: false };
+
+    const saved = await Promise.all([
+      updateProfile(db, ananya.id, { ...base, languages: ["Tamil"] }, NOW),
+      updateProfile(db, ananya.id, { ...base, intent: "marriage_soon" }, NOW),
+    ]);
+
+    expect(saved).toEqual([{ ok: true }, { ok: true }]);
+    expect(await memberRow(db, ananya.id)).toMatchObject({ languages: ["Tamil"], intent: "marriage_soon" });
+    // Each record says what its own save replaced: the first the row as it
+    // was, the second the row as the first save left it, whichever came first.
+    const records = (
+      await db.select().from(events).where(eq(events.type, "profile_updated")).orderBy(asc(events.id))
+    ).map((row) => (row.meta as { before?: unknown } | null)?.before);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toEqual({ languages: ["Hindi"], intent: "open" });
+    expect([
+      { languages: ["Tamil"], intent: "open" },
+      { languages: ["Hindi"], intent: "marriage_soon" },
+    ]).toContainEqual(records[1]);
   });
 
   it("refuses a line longer than the limit, and allows one exactly at it", async () => {

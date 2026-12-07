@@ -89,9 +89,10 @@ export const REPORT_CATEGORY_LABELS: Record<ReportCategory, string> = {
 };
 
 /**
- * Reports in these categories hide the reported profile at once, before any
- * human has looked. The law gives two hours for such complaints and a small
- * team has nobody awake at 3 am, so software meets the deadline.
+ * Reports in these categories can hide the reported profile at once, before
+ * any human has looked (`fileReport` in src/server/safety.ts decides when).
+ * The law gives two hours for such complaints and a small team has nobody
+ * awake at 3 am, so software meets the deadline.
  */
 export const AUTO_HIDE_CATEGORIES: readonly ReportCategory[] = ["fake_or_impersonation", "intimate_image"];
 

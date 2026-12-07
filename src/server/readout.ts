@@ -5,7 +5,7 @@ import { and, eq, isNotNull } from "drizzle-orm";
 import { ANSWER_TAGS, type AnswerTag } from "@/config/options";
 import { TAG_LOOKBACK_DAYS, TAG_SUPPRESSION_MIN } from "@/config/rules";
 import type { Db } from "@/db";
-import { answers, introductions, profileViews, questions } from "@/db/schema";
+import { answers, introductions, questions } from "@/db/schema";
 import { inTen, shareWithNone } from "@/lib/odds";
 import { addDays } from "@/lib/time";
 
@@ -36,8 +36,6 @@ export type MyPeriod = {
   written: number;
   /** How many of those have been read. */
   read: number;
-  /** How many of those were followed by the asker opening his profile. */
-  profilesOpened: number;
   /** How many of those drew a follow-up question. */
   followupsReceived: number;
   /** Introductions made to him in the period. */
@@ -78,22 +76,9 @@ async function myPeriod(db: Db, answererId: string, days: number, now: Date): Pr
       createdAt: answers.createdAt,
       readAt: answers.readAt,
       followupAskedAt: answers.followupAskedAt,
-      askerId: questions.askerId,
     })
     .from(answers)
-    .innerJoin(questions, eq(answers.questionId, questions.id))
     .where(and(eq(answers.answererId, answererId), inPeriod(answers.createdAt, since, now)));
-
-  const views = await db
-    .select({ viewerId: profileViews.viewerId, at: profileViews.at })
-    .from(profileViews)
-    .where(eq(profileViews.subjectId, answererId));
-
-  // An answer led to his profile being opened if the person who asked that
-  // question opened it at any time from the moment he answered.
-  const profilesOpened = written.filter((answer) =>
-    views.some((view) => view.viewerId === answer.askerId && view.at >= answer.createdAt),
-  ).length;
 
   const received = await db
     .select({ respondedAt: introductions.respondedAt, feeBasis: introductions.feeBasis })
@@ -103,7 +88,6 @@ async function myPeriod(db: Db, answererId: string, days: number, now: Date): Pr
   return {
     written: written.length,
     read: written.filter((answer) => answer.readAt !== null).length,
-    profilesOpened,
     followupsReceived: written.filter((answer) => answer.followupAskedAt !== null).length,
     introductions: received.length,
     // The fee basis is written only at his yes (see periodStats).

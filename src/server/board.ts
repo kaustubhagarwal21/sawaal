@@ -73,7 +73,7 @@ export type PeriodStats = {
   introductions: number;
   /** Introductions the answerer said yes to. */
   saidYes: number;
-  /** Introductions where at least one of the two said they met. */
+  /** Introductions where at least one of the two said they met, whatever block came after (see `periodStats`). */
   firstMeetings: number;
   /** Null when no answers were written. */
   introductionsPerAnswer: number | null;
@@ -136,6 +136,14 @@ export async function periodStats(db: Db, city: string, days: number, now: Date)
     // his yes, so the two together mean the conversation did open, even if it
     // has ended since.
     saidYes: made.filter((row) => byThen(row.respondedAt, upTo) && row.feeBasis !== null).length,
+    // Either word counts, whatever block came after it. Someone blocked after
+    // an ordinary goodbye keeps the We met button, so as not to be told of the
+    // block (`mayMarkMetOn`, introductions.ts). Anyone can read this figure,
+    // and his Readout gives it exactly, so leaving his word out would
+    // tell him of the block all the same. If she blocked him from her question
+    // page, beside an answer he wrote without being told who asked, it would
+    // also tell him that the question was hers. The Books, which only the
+    // founder reads, do leave his word out (books.ts).
     firstMeetings: made.filter((row) => byThen(row.metAskerAt, upTo) || byThen(row.metAnswererAt, upTo)).length,
     introductionsPerAnswer: written.length === 0 ? null : made.length / written.length,
   };

@@ -1,12 +1,13 @@
 import "server-only";
 
 import { and, eq, gt, isNull, lte } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 
 import type { FeeBasis, OrderStatus } from "@/config/options";
 import { ANSWERS_PER_QUESTION, QUESTION_OPEN_DAYS, REPORT_PERIODS_DAYS, WEEK_DAYS } from "@/config/rules";
 import { PILOT_MEASURES, type MeasureDefinition, type PilotMeasureId } from "@/content/books";
 import type { Db } from "@/db";
-import { answers, introductions, members, messages, orders, questions } from "@/db/schema";
+import { answers, blocks, introductions, members, messages, orders, questions } from "@/db/schema";
 import { addDays } from "@/lib/time";
 
 import { respondByFor } from "./introductions";
@@ -135,6 +136,11 @@ async function readCity(db: Db, city: string, now: Date) {
     .innerJoin(questions, eq(questions.id, answers.questionId))
     .where(and(eq(questions.city, city), lte(questions.openedAt, now), lte(answers.createdAt, now)));
 
+  // With the block each of the two made, if any, for `countsAsMeeting`. There
+  // is at most one block each way between two people, so each introduction
+  // is still one row.
+  const herBlock = alias(blocks, "her_block");
+  const hisBlock = alias(blocks, "his_block");
   const made = await db
     .select({
       id: introductions.id,
@@ -145,9 +151,13 @@ async function readCity(db: Db, city: string, now: Date) {
       endedAt: introductions.endedAt,
       metAskerAt: introductions.metAskerAt,
       metAnswererAt: introductions.metAnswererAt,
+      blockedByAskerAt: herBlock.at,
+      blockedByAnswererAt: hisBlock.at,
     })
     .from(introductions)
     .innerJoin(questions, eq(questions.id, introductions.questionId))
+    .leftJoin(herBlock, and(eq(herBlock.blockerId, introductions.askerId), eq(herBlock.blockedId, introductions.answererId)))
+    .leftJoin(hisBlock, and(eq(hisBlock.blockerId, introductions.answererId), eq(hisBlock.blockedId, introductions.askerId)))
     .where(and(eq(questions.city, city), lte(introductions.createdAt, now)));
 
   // Her opening line is written before his yes, so only a message she sent
@@ -209,6 +219,32 @@ function finishedJoining(person: Person, now: Date): boolean {
 /** He said yes by `now`. Stepping back also records a response; only a yes records what it cost. */
 function saidYes(introduction: Introduction, now: Date): boolean {
   return introduction.feeBasis !== null && by(introduction.respondedAt, now);
+}
+
+/**
+ * The Books count a first meeting by `now` when either of the two said they
+ * met before any block between them, whoever made it.
+ *
+ * After an ordinary goodbye, the one who was blocked keeps the We met button,
+ * because taking it away would tell them of the block (`mayMarkMetOn`,
+ * introductions.ts). Their word is kept, but it never reaches the screen of
+ * the one who blocked, who would not stand behind it, so the founder's count
+ * leaves it out. A word given before the block counts, and goes on counting.
+ *
+ * The Board counts that word all the same (`periodStats`, board.ts): anyone
+ * can read the Board, the one who was blocked included, and a public figure
+ * that left the word out would tell them of the block. Only the founder
+ * reads the Books.
+ */
+function countsAsMeeting(introduction: Introduction, now: Date): boolean {
+  const blockedAt = [introduction.blockedByAskerAt, introduction.blockedByAnswererAt].filter(
+    (at): at is Date => at !== null,
+  );
+  const saidBeforeAnyBlock = (at: Date | null): boolean => {
+    if (at === null || at > now) return false;
+    return blockedAt.every((block) => at < block);
+  };
+  return saidBeforeAnyBlock(introduction.metAskerAt) || saidBeforeAnyBlock(introduction.metAnswererAt);
 }
 
 /**
@@ -292,7 +328,7 @@ const FUNNEL_LABELS: Record<FunnelStepId, string> = {
   introductions: "Introductions made",
   saidYes: "Introductions answered yes",
   askerWrote: "Conversations in which the asker wrote after the yes",
-  met: 'Introductions where either of them said "we met"',
+  met: 'Introductions where either of them said "we met" before any block between them',
 };
 
 function funnelFor(city: City, inTime: Map<string, number>, now: Date): FunnelStep[] {
@@ -303,7 +339,8 @@ function funnelFor(city: City, inTime: Map<string, number>, now: Date): FunnelSt
 
   const answered = city.asked.filter((question) => (inTime.get(question.id) ?? 0) > 0);
   const yeses = city.made.filter((introduction) => saidYes(introduction, now));
-  const metBy = (introduction: Introduction) => by(introduction.metAskerAt, now) || by(introduction.metAnswererAt, now);
+  // Unlike the Board, a word that they met given at or after a block between the two is not counted.
+  const metBy = (introduction: Introduction) => countsAsMeeting(introduction, now);
 
   // Apart from the steps that start counting something new, each step is a
   // part of the step named beside it, so no share can pass 100%. A question
