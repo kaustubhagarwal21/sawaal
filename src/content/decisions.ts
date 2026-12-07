@@ -70,13 +70,17 @@ const FEE = rupees(INTRODUCTION_FEE_INR);
 /** The stub exactly as the product prints it. */
 const EXAMPLE_STUB = describeAsker({ gender: "woman", age: 25, cityName: "Bengaluru" });
 
-/** What eLitmus charges for its own test, used below as a yardstick for money. */
-const PH_TEST_FEE_INR = 850;
-
-/** How many test fees a sum of rupees comes to, rounded to the nearest ten. */
-function inTestFees(amountInr: number): number {
-  return Math.round(amountInr / PH_TEST_FEE_INR / 10) * 10;
-}
+/**
+ * What eLitmus charges for its own test, used below as a yardstick for money.
+ *
+ * Two entries below ("employers-out" and "honest-money") state a first year's
+ * fees, and that sum in pH Tests, as the founder's Books work it out
+ * (`revenueFor("firstYear")` in books.ts). The Books read this file for its
+ * kill lines, so this file cannot read the Books back without a circular
+ * import. The sums are therefore written out in words, and content.test.ts
+ * works them out again and fails if the words and the arithmetic disagree.
+ */
+export const PH_TEST_FEE_INR = 850;
 
 // ---------------------------------------------------------------- evidence
 
@@ -570,8 +574,8 @@ export const DECISIONS: Decision[] = [
   {
     id: "price-at-his-yes",
     title: `${FEE}, and only at his yes`,
-    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to an introduction from a named person. ${FIRST_INTRODUCTION_FREE ? "His first is free, and he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she sends nothing for ${REFUND_IF_SILENT_DAYS} days, if she ends it without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours, or if a report is upheld.`,
-    why: `The brief says users will not pay and use the free part. I agree, so the free part is the whole product, and the charge sits at the moment something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief already charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
+    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to an introduction from a named person. ${FIRST_INTRODUCTION_FREE ? "His first is free, and he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she writes nothing for ${REFUND_IF_SILENT_DAYS} days, ends it without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours, deletes her account or is removed while they talk, or his report about her is upheld.`,
+    why: `The brief says users will not pay and use the free part. I agree, so the free part is the whole product, and the charge comes when something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
     evidence: [
       EVIDENCE.subscriptionConversion,
       EVIDENCE.naukriConversion,
@@ -581,7 +585,7 @@ export const DECISIONS: Decision[] = [
     ],
     rejected: [
       {
-        option: "A monthly Plus subscription at Rs 149 to 199",
+        option: "A monthly subscription at Rs 149 to 199",
         reason: "The nearest benchmarks convert at about 1 to 3 in 100.",
       },
       {
@@ -590,10 +594,10 @@ export const DECISIONS: Decision[] = [
       },
       {
         option: "A Rs 99 commitment fee or deposit to confirm a date",
-        reason: "It needs the service to arrange the date and to hold members' money. I do neither.",
+        reason: "It needs the service to arrange dates and hold members' money: I do neither.",
       },
     ],
-    assumption: `That a man chosen by a named person will pay about the price of a coffee to say yes. The right price is unknown: a pilot would test Rs 99, ${FEE} and Rs 249 on separate groups.`,
+    assumption: `That a man chosen by a named person will pay about a coffee's price to say yes. The right price is unknown: a pilot would test Rs 99, ${FEE} and Rs 249 on separate groups.`,
   },
   {
     id: "nothing-else-for-sale",
@@ -620,7 +624,7 @@ export const DECISIONS: Decision[] = [
       },
     ],
     assumption:
-      "That one small charge at one moment can cover a pilot's cash costs. It cannot pay a salary. The last entry on this page says so with numbers.",
+      "That a pilot can do without them, because it is there to learn, not to earn. One small charge covers little of its costs, let alone a salary: the founder's Books show the sums.",
   },
   {
     id: "follow-up-and-paste",
@@ -713,7 +717,7 @@ export const DECISIONS: Decision[] = [
     title: "Employers are left out of the revenue",
     decision:
       "No employer pays for anything here, sees anything, or is pitched anything. There are no sponsored socials, no route through HR, and no employer page or export.",
-    why: `eLitmus's hiring business rests on the companies that use it and on candidates trusting what a test company does with their details. Dating in one city might bring in what ${inTestFees(100_000)} to ${inTestFees(200_000)} pH Tests do. I will not risk the first for the second. One client who objects, or one candidate who believes HR can see who is dating, costs more than the pilot can earn. That is as far as I can cost it: the upside has no evidence behind it, and the downside is the core business.`,
+    why: `eLitmus's hiring business rests on the companies that use it and on candidates trusting what a test company does with their details. At best, a first year of dating in one city earns the fees of about 150 pH Tests. I will not risk the first for the second. One client who objects, or one candidate who believes HR can see who is dating, costs more than the pilot can earn. That is as far as I can cost it: the upside has no evidence behind it, and the downside is the core business.`,
     evidence: [EVIDENCE.clientCompanies, EVIDENCE.elitmusPurposes, EVIDENCE.phTestFee],
     rejected: [
       {
@@ -786,7 +790,7 @@ export const DECISIONS: Decision[] = [
     id: "auto-hide",
     title: `Software meets the ${TAKEDOWN_HOURS}-hour clock`,
     decision:
-      "A report of an intimate image, or of a fake or impersonating profile, hides the reported profile and photo at once, before any person has looked. A person then reviews it. Any upheld report refunds the fee.",
+      "A report of an intimate image, or of a fake or impersonating profile, hides the reported profile and photo at once, before any person has looked. A person then reviews it. If the report is upheld and came from someone who paid to say yes to the person reported, that fee is refunded.",
     why: `The rules have required action on such complaints within ${TAKEDOWN_HOURS} hours since February 2026. A company of about thirty people has nobody on shift at three in the morning, and I will not pretend a pilot hires night moderators. The cost is that a false report can hide an honest person until someone reviews it. I accept that: a hidden profile can be restored, and an image left up cannot be taken back.`,
     evidence: [EVIDENCE.takedownClock, EVIDENCE.elitmusSize],
     rejected: [
@@ -823,7 +827,7 @@ export const DECISIONS: Decision[] = [
     title: "The honest size of the money",
     decision:
       "I present city one as an experiment sized to what a bootstrapped company can afford to lose, not as a business.",
-    why: `Revenue is questions, times introductions per question, times the share answered yes, times the share kept after refunds, times ${FEE}. My first sum counted every introduction as paid. The review corrected it to roughly Rs 1 to 2 lakh a year, at Rs 199 and on generous volumes, so I treat that as a ceiling. It is what ${inTestFees(100_000)} to ${inTestFees(200_000)} pH Tests bring in. For it to matter, four things must hold: more cities, each new batch refilling the asking side, older batches answering, and a larger charge when a pair turns serious (a verified page a family can read, described but not built).`,
+    why: `Revenue is questions, times introductions per question, times the shares answered yes, paid for and kept after refunds, times ${FEE}. My first sum counted every introduction as paid; at Rs 199 the review corrected it to roughly Rs 1 to 2 lakh a year. At ${FEE}, on generous volumes, the founder's Books put a first year at about Rs 1.3 lakh, the fees of about 150 pH Tests: a ceiling and not a forecast. To matter, it needs more cities, new batches refilling the asking side, older batches answering, and a larger charge when a pair turns serious (a verified page a family can read, described but not built).`,
     evidence: [
       EVIDENCE.phTestFee,
       EVIDENCE.elitmusSize,

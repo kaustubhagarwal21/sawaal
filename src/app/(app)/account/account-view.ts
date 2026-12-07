@@ -97,9 +97,10 @@ function consequenceOf(
       : "Your profile cannot be live without it.";
   }
   if (consent.item === "import:college") {
-    if (!giveable) return "A college can be brought across only while verifying, and yours was not.";
+    // Said the same way whether no college ever came across or one was removed when this was withdrawn.
+    if (!giveable) return "No college is held for you. A college can be brought across only while verifying.";
     return consent.granted
-      ? "Withdrawing it is recorded, but it does not remove the college already brought across. Whether that college is shown is your choice, on your profile."
+      ? "Withdrawing it removes your college: it can no longer appear on your profile, and the tick that keeps you apart from people from your college is cleared. A college can be brought across only while verifying, so it cannot be given again afterwards."
       : null;
   }
   if (consent.item === "email:product_news") {
@@ -189,12 +190,13 @@ function howOften(times: number): string {
   return `${times} times`;
 }
 
-/** The one charge in the product and when it comes back by itself. */
+/** The one charge in the product and every case in which it comes back, as the terms list them. */
 export function feeRule(): string {
   return (
     `The one charge is Rs ${INTRODUCTION_FEE_INR}, when you say yes to an introduction. It comes back by itself ` +
-    `if no reply comes within ${REFUND_IF_SILENT_DAYS} days of your yes, if the introduction is withdrawn within ` +
-    `${REFUND_IF_WITHDRAWN_HOURS} hours of it, or if a report about it is upheld.`
+    `if the other person writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes, ends the introduction ` +
+    `without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, deletes their account or is removed ` +
+    "while you are talking, or if your report about them in that introduction is upheld."
   );
 }
 
@@ -298,8 +300,8 @@ export const STAYS: readonly { what: string; why: string }[] = [
     why: "The person you reported should still be reviewed.",
   },
   {
-    what: "Lines in the event log that the city's numbers are counted from, with the link to you cleared.",
-    why: "The published numbers should not change because someone left.",
+    what: "Lines in the event log, with the link to you cleared. Each notes something that happened and when, such as an answer being written, never the words of a question, answer or message.",
+    why: "It is the record of how the service has been used, and that record should not change because someone left.",
   },
   {
     what: "If you verified with an eLitmus record, a short note tied to that record: whether you were suspended, which blocks involved you, and whether your free first introduction and your waiver were used.",

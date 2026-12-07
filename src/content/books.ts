@@ -446,7 +446,7 @@ export const REVENUE_FACTORS: readonly RevenueFactor[] = [
     name: "Share kept after refunds",
     kind: "share",
     values: { pilot: KEPT_SHARE, firstYear: KEPT_SHARE },
-    basis: `Assumed. A fee goes back if the asker sends nothing for ${REFUND_IF_SILENT_DAYS} days, withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours, or a report is upheld.`,
+    basis: `Assumed. A fee goes back if the asker writes nothing for ${REFUND_IF_SILENT_DAYS} days after the yes, ends the introduction without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of the yes, deletes their account or is removed while the two are talking, or if the answerer's report about the asker is upheld.`,
   },
   {
     id: "price",
@@ -474,7 +474,7 @@ const FIRST_YEAR_REVENUE_INR = revenueFor("firstYear");
 /** The arithmetic, said plainly. */
 export const REVENUE_PLAINLY: readonly string[] = [
   `In the pilot most yeses are somebody's free first or a yearly waiver, so the sum for its ${PILOT_DAYS} days comes to ${inr(PILOT_REVENUE_INR)}: of the order of ten thousand rupees.`,
-  `A first year in one city earns roughly Rs 1 to 2 lakh. On the generous volumes above the sum is ${lakh(FIRST_YEAR_REVENUE_INR)}, which is a ceiling and not a forecast.`,
+  `On the generous volumes above, a first year in one city comes to about ${lakh(FIRST_YEAR_REVENUE_INR)}: a ceiling and not a forecast.`,
   `The pilot costs about ${lakh(PILOT_COST_INR)}, so its fees pay back about ${percent(PILOT_REVENUE_INR / PILOT_COST_INR)} of what it spends. City one is an experiment sized to what a bootstrapped company can afford to lose, not a business.`,
 ];
 

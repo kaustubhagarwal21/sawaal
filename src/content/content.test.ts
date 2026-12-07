@@ -38,7 +38,8 @@ import {
   WEEK_DAYS,
 } from "@/config/rules";
 
-import { DECISIONS } from "./decisions";
+import { lakh, revenueFor } from "./books";
+import { DECISIONS, PH_TEST_FEE_INR } from "./decisions";
 import { COMMUNITY_RULES_DOC } from "./docs/community-rules";
 import { ELITMUS_DATA_DOC } from "./docs/elitmus-data";
 import { GRIEVANCE_DOC } from "./docs/grievance";
@@ -389,6 +390,74 @@ describe("the decisions", () => {
     const price = DECISIONS.find((decision) => decision.id === "price-at-his-yes");
     expect(price?.title).toContain(`Rs ${INTRODUCTION_FEE_INR}`);
     expect(price?.decision).toContain(`The one charge is Rs ${INTRODUCTION_FEE_INR}`);
+  });
+});
+
+/** What a decision says in its own words: everything but the evidence, which quotes other people. */
+function ownWordsOf(id: string): string {
+  const decision = DECISIONS.find((one) => one.id === id);
+  if (!decision) throw new Error(`The decisions page has no entry called "${id}".`);
+  return [
+    decision.title,
+    decision.decision,
+    decision.why,
+    decision.assumption,
+    decision.killLine ?? "",
+    ...decision.rejected.flatMap((rejected) => [rejected.option, rejected.reason]),
+  ].join(" ");
+}
+
+/**
+ * The decisions page cannot import the founder's Books (they import it), so
+ * it states a first year's money in words. These checks work the sums out
+ * again and fail if the words drift from the arithmetic.
+ */
+describe("a first year's money, as the founder's Books work it out", () => {
+  const firstYear = revenueFor("firstYear");
+  /** The same sum in pH Test fees, to the nearest ten, as the page says it ("about 150 pH Tests"). */
+  const inTestFees = Math.round(firstYear / PH_TEST_FEE_INR / 10) * 10;
+
+  it("is stated on the decisions page as the Books compute it, and called a ceiling, not a forecast", () => {
+    const money = ownWordsOf("honest-money");
+    expect(money).toContain(`about ${lakh(firstYear)}`);
+    expect(money).toContain(`about ${inTestFees} pH Tests`);
+    expect(money).toContain("a ceiling and not a forecast");
+    expect(ownWordsOf("employers-out")).toContain(`about ${inTestFees} pH Tests`);
+  });
+
+  it("is the only number of pH Tests the decisions page gives", () => {
+    const stated = DECISIONS.flatMap((decision) =>
+      [...ownWordsOf(decision.id).matchAll(/(\d[\d,]*) pH Tests?\b/g)].map((match) => match[1]),
+    );
+    expect(stated.length).toBeGreaterThanOrEqual(2);
+    for (const count of stated) expect(count).toBe(String(inTestFees));
+  });
+});
+
+describe("refunds, wherever a page states them", () => {
+  it("list on the decisions page every case the terms list", () => {
+    const price = DECISIONS.find((decision) => decision.id === "price-at-his-yes")?.decision ?? "";
+    const cases = [
+      `writes nothing for ${REFUND_IF_SILENT_DAYS} days`,
+      "ends it without writing",
+      `within ${REFUND_IF_WITHDRAWN_HOURS} hours`,
+      "deletes her account or is removed",
+      "his report about her is upheld",
+    ];
+    for (const words of cases) expect(price).toContain(words);
+    // One case for each bullet of the terms' list, so a case added there has to be added here too.
+    const terms = TERMS_DOC.sections.find((section) => section.heading === "Refunds");
+    expect(terms?.bullets).toHaveLength(cases.length);
+  });
+
+  it("never promise a fee back for an upheld report without saying it must be the payer's report", () => {
+    const decisionSentences = DECISIONS.flatMap((decision) => sentencesOf(ownWordsOf(decision.id)));
+    const docSentences = DOCS.flatMap((doc) => passagesOf(doc).flatMap(sentencesOf));
+    const aboutUpheldReports = [...decisionSentences, ...docSentences].filter(
+      (sentence) => /\bupheld\b/.test(sentence) && /\b(refund\w*|fee)\b/.test(sentence),
+    );
+    expect(aboutUpheldReports.length).toBeGreaterThanOrEqual(4);
+    for (const sentence of aboutUpheldReports) expect(sentence).toMatch(/\b(your report|his report|you made|paid)\b/);
   });
 });
 

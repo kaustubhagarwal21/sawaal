@@ -230,12 +230,22 @@ describe("the revenue arithmetic", () => {
     expect(revenueFor("firstYear")).toBeLessThanOrEqual(2 * LAKH);
   });
 
-  it("says so plainly, with the sums it computed", () => {
+  it("says so plainly, with the sums it computed, and calls a first year's sum a ceiling", () => {
     const plainly = REVENUE_PLAINLY.join(" ");
     expect(plainly).toContain(inr(revenueFor("pilot")));
-    expect(plainly).toContain(lakh(revenueFor("firstYear")));
+    expect(plainly).toContain(`about ${lakh(revenueFor("firstYear"))}: a ceiling and not a forecast`);
     expect(plainly).toContain(lakh(PILOT_COST_INR));
-    expect(plainly).toContain("Rs 1 to 2 lakh");
+    // One figure for a first year, the computed one, and no range beside it.
+    expect(plainly).not.toMatch(/Rs \d+ to \d+ lakh/);
+  });
+
+  it("assumes refunds in the cases the product refunds, saying whose report must be upheld", () => {
+    const basis = revenueFactor("keptShare").basis;
+    expect(basis).toContain(`writes nothing for ${REFUND_IF_SILENT_DAYS} days after the yes`);
+    expect(basis).toContain("ends the introduction without writing");
+    expect(basis).toContain(`within ${REFUND_IF_WITHDRAWN_HOURS} hours of the yes`);
+    expect(basis).toContain("deletes their account or is removed while the two are talking");
+    expect(basis).toContain("the answerer's report about the asker is upheld");
   });
 
   it("names the routes to money that matters, the family page with its price", () => {

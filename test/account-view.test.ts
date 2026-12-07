@@ -112,22 +112,31 @@ describe("the consents a member is shown", () => {
     expect(line.consequence).toBe("Your profile cannot be live without it. Sign it again, then resume your profile.");
   });
 
-  it("does not offer a college that was never brought across, and says why", () => {
+  it("does not offer a college when none is held, whether none came across or it was withdrawn, and says why", () => {
+    // Withdrawing the college removes it (withdrawConsent), so afterwards the member holds none, as one who never brought it across.
     const facts = { ...ELITMUS, collegeKnown: false };
-    const line = lineFor(consentLines(withAnswer(catalogue(true), "import:college", false), facts), "import:college");
-    expect(line.offer).toBeNull();
-    expect(line.consequence).toBe("A college can be brought across only while verifying, and yours was not.");
+    for (const answeredAt of [NOW, null]) {
+      const consents = withAnswer(catalogue(true), "import:college", false, answeredAt);
+      const line = lineFor(consentLines(consents, facts), "import:college");
+      expect(line.offer).toBeNull();
+      expect(line.consequence).toBe("No college is held for you. A college can be brought across only while verifying.");
+    }
   });
 
-  it("offers the college again when it was brought across and the consent later withdrawn", () => {
+  it("offers the college whenever one is held and the consent is not given", () => {
     const line = lineFor(consentLines(withAnswer(catalogue(true), "import:college", false), ELITMUS), "import:college");
     expect(line.binding).toBe(false);
     expect(line.offer).toEqual({ choice: "give", label: "Give it again" });
   });
 
-  it("says plainly that withdrawing the college does not remove it", () => {
+  it("says before the college is withdrawn that it will be removed with the tick that used it, and cannot be given again", () => {
     const line = lineFor(consentLines(catalogue(true), ELITMUS), "import:college");
-    expect(line.consequence).toContain("does not remove the college already brought across");
+    expect(line.offer).toEqual({ choice: "withdraw", label: "Withdraw" });
+    expect(line.consequence).toContain("Withdrawing it removes your college");
+    expect(line.consequence).toContain("can no longer appear on your profile");
+    expect(line.consequence).toContain("the tick that keeps you apart from people from your college is cleared");
+    expect(line.consequence).toContain("it cannot be given again afterwards");
+    expect(line.consequence).not.toContain("does not remove");
   });
 
   it("turns product news on and off, and says the member's own notices carry on either way", () => {
@@ -235,12 +244,15 @@ describe("payments", () => {
     };
   }
 
-  it("states the one charge and every way it comes back, from the rules", () => {
+  it("states the one charge and every way it comes back, as the terms list them, from the rules", () => {
     const rule = feeRule();
     expect(rule).toContain(`Rs ${INTRODUCTION_FEE_INR}`);
-    expect(rule).toContain(`within ${REFUND_IF_SILENT_DAYS} days of your yes`);
-    expect(rule).toContain(`within ${REFUND_IF_WITHDRAWN_HOURS} hours of it`);
-    expect(rule).toContain("a report about it is upheld");
+    // The five cases in the terms: silence, ending without writing, ending soon, leaving or removal, an upheld report.
+    expect(rule).toContain(`writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes`);
+    expect(rule).toContain("ends the introduction without writing");
+    expect(rule).toContain(`within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes`);
+    expect(rule).toContain("deletes their account or is removed while you are talking");
+    expect(rule).toContain("your report about them in that introduction is upheld");
     expectHouseStyle(rule);
   });
 
@@ -340,6 +352,14 @@ describe("deleting an account", () => {
       expectHouseStyle(item.why);
     }
     ERASED.forEach(expectHouseStyle);
+  });
+
+  it("describes the event log as what it is, a record, and not as the source of any published number", () => {
+    // The Board, the Readout and the Books count from the product's own tables (questions, answers, introductions, orders and the like), never from the log.
+    const log = STAYS.find((item) => item.what.includes("event log"));
+    expect(log?.what).toContain("with the link to you cleared");
+    expect(log?.what).toContain("never the words of a question, answer or message");
+    expect(`${log?.what} ${log?.why}`).not.toMatch(/numbers|counted|published/);
   });
 
   it("names the record that stops a ban being undone by joining again", () => {

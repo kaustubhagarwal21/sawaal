@@ -65,7 +65,8 @@ export const GRIEVANCE_DOC: Doc = {
       heading: "What can happen after a review",
       paragraphs: [
         "The reviewer can dismiss the report, warn the member, or suspend the member. A suspended member sees nobody and is seen by nobody.",
-        "If a report about an introduction is upheld, the fee paid for that introduction is refunded.",
+        "A warning or a suspension upholds the report. If you paid for an introduction and your report about the other person in it is upheld, your fee is refunded.",
+        "A suspension also ends every introduction the member has going, and anyone who paid to talk to them in one of those gets the fee back.",
         "The person who was reported is not told who reported them.",
       ],
     },
