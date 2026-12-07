@@ -6,6 +6,7 @@ import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import type { Decision, IntroductionStatus } from "@/config/options";
 import type { Db } from "@/db";
 import { answers, blocks, introductions, members, profileViews, questions, users } from "@/db/schema";
+import { wasTakenBack, type ReturnFacts } from "@/lib/answer-return";
 import { isId } from "@/lib/ids";
 import { addDays } from "@/lib/time";
 
@@ -44,26 +45,44 @@ type AnswerState = { decision: Decision | null; decidedAt: Date | null; slotRetu
  * `UNREAD_RETURN_DAYS` with no decision it has, whether or not the job that
  * writes `slotReturnedAt` (returnUnreadSlots) has run yet: what anyone sees
  * must not depend on when that job last ran.
+ *
+ * An answer its writer took back did not go back unread, even though the
+ * same column marks it (`howAnswerReturned`, src/lib/answer-return.ts): it is
+ * shown as taken back, and its slot stays used.
  */
-export function wentBackUnread(
-  answer: { decision: Decision | null; slotReturnedAt: Date | null; createdAt: Date },
-  now: Date,
-): boolean {
-  if (answer.slotReturnedAt !== null) return true;
-  return answer.decision === null && addDays(answer.createdAt, UNREAD_RETURN_DAYS) <= now;
+export function wentBackUnread(answer: ReturnFacts, now: Date): boolean {
+  if (answer.decision !== null || wasTakenBack(answer)) return false;
+  return answer.slotReturnedAt !== null || addDays(answer.createdAt, UNREAD_RETURN_DAYS) <= now;
+}
+
+/**
+ * Whether nothing more can be done with an answer: it went back to its writer
+ * unread, or he took it back. Every act of hers on an answer (a keep, a pass,
+ * a tag, a follow-up, introducing herself) is refused once this is true, and
+ * an answer for which it is true no longer waits for her decision.
+ */
+export function outOfHerHands(answer: ReturnFacts, now: Date): boolean {
+  return wasTakenBack(answer) || wentBackUnread(answer, now);
 }
 
 /**
  * Does an answer still let the asker read its writer's profile?
  *
- * With an introduction that came from it: while that introduction is offered
- * or open. Before she has decided: until the answer goes back to its writer
- * unread. Once she has decided, keep or pass alike: until `KEEP_DAYS` after
- * the decision. Keep and pass end at the same moment on purpose. The writer's
- * Seen-by list mirrors this rule, and an honest list must not tell him which
- * of the two she chose.
+ * Not once its writer has taken it back ("Stop showing my profile to this
+ * person"), decided or not: from that moment it shows her nothing of him.
+ * Otherwise, with an introduction that came from it: while that introduction
+ * is offered or open. Before she has decided: until the answer goes back to
+ * its writer unread. Once she has decided, keep or pass alike: until
+ * `KEEP_DAYS` after the decision. Keep and pass end at the same moment on
+ * purpose. The writer's Seen-by list mirrors this rule, and an honest list
+ * must not tell him which of the two she chose.
+ *
+ * (An answer is never taken back while an introduction through it names her
+ * to him: then he knows who she is, so Block blocks her and "Stop showing my
+ * profile" changes nothing. See `blockByAnswer` and `takeBackAnswer`.)
  */
 export function answerOpensProfile(answer: AnswerState, introductionStatus: IntroductionStatus | null, now: Date): boolean {
+  if (wasTakenBack(answer)) return false;
   if (introductionStatus !== null) return LIVE.includes(introductionStatus);
   if (answer.decision === null) return !wentBackUnread(answer, now);
   return answer.decidedAt !== null && addDays(answer.decidedAt, KEEP_DAYS) > now;
@@ -72,11 +91,13 @@ export function answerOpensProfile(answer: AnswerState, introductionStatus: Intr
 /**
  * When the view an answer opens will end as things stand, for the Seen-by
  * line. Null while an introduction is alive: it lasts as long as that does.
+ * Never later than the moment its writer took it back.
  */
 function answerViewEnds(
   answer: AnswerState & { createdAt: Date },
   introductionStatus: IntroductionStatus | null,
 ): Date | null {
+  if (wasTakenBack(answer)) return answer.slotReturnedAt;
   if (introductionStatus !== null) return null;
   if (answer.decision === null) return addDays(answer.createdAt, UNREAD_RETURN_DAYS);
   return answer.decidedAt === null ? null : addDays(answer.decidedAt, KEEP_DAYS);
@@ -217,6 +238,11 @@ async function lastOpenedSince(db: Db, viewerId: string, subjectId: string, sinc
  * The mirror of `profileAccess`: everyone who can see my profile right now,
  * why, and until when. A new asker's list is empty, and the product says so
  * on her first screen: "Seen by 0 people".
+ *
+ * Exact for every line that names its viewer. A line that does not (someone
+ * whose question I answered and who has not introduced herself) follows only
+ * my answer and her decision on it, so it may outlast her access while she is
+ * out of view or after a block: see the note at the end.
  */
 export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<SeenByEntry[]> {
   if (!isId(userId) || !(await isShowable(db, userId))) return [];
@@ -293,10 +319,19 @@ export async function whoCanSeeMe(db: Db, userId: string, now: Date): Promise<Se
     });
   }
 
-  // Leave out anyone who could not actually load the profile (blocked, suspended, paused).
+  // Leave out anyone named who could not actually load the profile (blocked,
+  // suspended, paused, hidden for review). A line that names nobody is not
+  // checked against its viewer: it lasts until the end its answer gives it,
+  // whatever becomes of her. Were it to go when she pauses, is hidden, or a
+  // block is made between us, it would go at the same moment as the line and
+  // the conversation of someone I know by name exactly when the question was
+  // hers, and tell me who asked it. The price is that such a line can outlast
+  // her access, which errs towards listing someone who can no longer see me,
+  // never towards leaving out someone who can. My own standing was checked at
+  // the top.
   const visible: SeenByEntry[] = [];
   for (const { viewer, named, ...entry } of entries) {
-    if ((await profileAccess(db, viewer, userId, now)) === "none") continue;
+    if (named && (await profileAccess(db, viewer, userId, now)) === "none") continue;
     visible.push({
       ...entry,
       viewerId: named ? viewer : null,

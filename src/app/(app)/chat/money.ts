@@ -1,5 +1,6 @@
 import type { OrderStatus } from "@/config/options";
-import { REFUND_IF_SILENT_DAYS, REFUND_IF_WITHDRAWN_HOURS, WAIVERS_PER_YEAR } from "@/config/rules";
+import { REFUND_IF_WITHDRAWN_HOURS, WAIVERS_PER_YEAR } from "@/config/rules";
+import { refundCases } from "@/lib/fee-rule";
 import type { Fee } from "@/server/payments";
 
 import { nameFor } from "../introductions/stages";
@@ -30,17 +31,27 @@ export function feeOffer(fee: Fee): FeeOffer {
   };
 }
 
-/** The two things that send a fee back, after "...comes back automatically if". */
+/** Every case that sends a fee back, after "...comes back by itself if", in the words the Account page uses. */
 function refundConditions(otherFirstName: string): string {
-  return (
-    `${nameFor(otherFirstName)} sends no message within ${REFUND_IF_SILENT_DAYS} days of your yes, ` +
-    `or withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of it`
-  );
+  return refundCases(nameFor(otherFirstName), "this");
 }
 
 /** When a fee goes back without anyone having to ask. Said once, before he pays. */
 export function refundRule(otherFirstName: string): string {
-  return `If you pay, the fee comes back automatically if ${refundConditions(otherFirstName)}.`;
+  return `If you pay, the fee comes back by itself if ${refundConditions(otherFirstName)}.`;
+}
+
+/**
+ * For the asker, before she withdraws from or closes an open conversation:
+ * when ending it sends his fee back (`refundWhenAskerEnds` on the server; a
+ * block from her follows the same rule). It is said whether or not he paid,
+ * because what he paid is his business and not hers.
+ */
+export function feeBackIfYouEnd(): string {
+  return (
+    "If they paid to say yes, the fee goes back to them if you have not written to them since their yes, " +
+    `or if they said yes within the last ${REFUND_IF_WITHDRAWN_HOURS} hours.`
+  );
 }
 
 type OrderLike = {
@@ -75,7 +86,7 @@ export function paymentLines(
       lines.push(`You paid Rs ${order.amountInr} on ${dayLabel(order.createdAt)}, and it was returned${when}.${why}`);
     } else {
       lines.push(`You paid Rs ${order.amountInr} on ${dayLabel(order.createdAt)}.`);
-      if (open) lines.push(`It comes back automatically if ${refundConditions(otherFirstName)}.`);
+      if (open) lines.push(`It comes back by itself if ${refundConditions(otherFirstName)}.`);
     }
   }
   return { paid: true, lines };

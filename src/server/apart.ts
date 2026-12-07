@@ -37,6 +37,43 @@ import { findMember, type MemberRow } from "./facts";
  * After that, no later change opens or closes a profile: only a block does.
  * His languages and what he is looking for, which her filters look at, are
  * treated the same way (see FilterFacts).
+ *
+ * The rule holds only if every change after joining leaves a dated record of
+ * what it replaced: a change with no record would have the questions already
+ * open judged with the new value. (A change made while joining needs none:
+ * a question reaches a member only once they have joined.) So here is what
+ * the judge reads, and every place that writes it:
+ *
+ *   - the three ticks and the employer: setPrivacyChoices (members.ts), which
+ *     records PRIVACY_CHOICES_SET;
+ *   - the college: brought across only while joining (importFromElitmus), and
+ *     removed only by withdrawing its consent (withdrawConsent), which records
+ *     PRIVACY_CHOICES_SET like any other change of these choices;
+ *   - the home state: written once, when joining starts (startMembership);
+ *   - his languages and intent, for her filters: updateProfile, which records
+ *     PROFILE_UPDATED;
+ *   - the avoid list: every address is dated when it is added
+ *     (addToAvoidList); clearing is recorded for him and refused to her while
+ *     the list guards her open question (clearAvoidList, avoid.ts); a deleted
+ *     account takes its list with it, and its questions too;
+ *   - the addresses a person is known by: the sign-in address, which nothing
+ *     changes, and the eLitmus address, claimed only while joining;
+ *   - when a member finished joining: the "joined" record (completeJoining).
+ *
+ * apart.test.ts checks this list against the code. Three things are outside
+ * it, and each can change, part way through an open question's life, whether
+ * he is shown it or what its stub says:
+ *
+ *   - her own languages, which her shared-language filter and her stub read:
+ *     updateProfile records them as it records his, but eligibility.ts reads
+ *     them from her row as it is now, not as it was when she posted (which
+ *     filterFactsAt gives for her too);
+ *   - his age, which her age range reads: it is worked out from his year of
+ *     birth at the moment of each check, so it moves on at the new year;
+ *   - the demo's reset of its evaluator personas (src/demo/evaluators.ts): it
+ *     puts their ticks, employer, languages and intent back without a record,
+ *     empties their avoid lists without recording a clearing, and deletes
+ *     their records of profile edits and of clearing.
  */
 
 /** A member, with the address they joined with. */
@@ -58,15 +95,26 @@ export function employerKeyOf(employer: string | null): string | null {
   return key === null ? null : keyedHash(`employer:${key}`);
 }
 
-/** The choices a member can change after joining: the three ticks and the employer. College and home state are fixed by then. */
+/** The college in the same form as the employer, for the same reasons. */
+export function collegeKeyOf(college: string | null): string | null {
+  const key = orgKey(college);
+  return key === null ? null : keyedHash(`college:${key}`);
+}
+
+/**
+ * The choices a member can change after joining: the three ticks, the
+ * employer, and the college, which can be withdrawn but never added. The home
+ * state is fixed by then.
+ */
 export type ChangeableChoices = Pick<
   KeepApartFacts,
-  "employerKey" | "hideFromCollege" | "hideFromEmployer" | "hideFromHomeState"
+  "collegeKey" | "employerKey" | "hideFromCollege" | "hideFromEmployer" | "hideFromHomeState"
 >;
 
 /** What a member's record of a change keeps about the choices being replaced. */
 export function choicesReplacedBy(member: MemberRow): ChangeableChoices {
   return {
+    collegeKey: collegeKeyOf(member.college),
     employerKey: employerKeyOf(member.employer),
     hideFromCollege: member.hideFromCollege,
     hideFromEmployer: member.hideFromEmployer,
@@ -74,24 +122,33 @@ export function choicesReplacedBy(member: MemberRow): ChangeableChoices {
   };
 }
 
+/**
+ * What one stored record says it replaced. A record written before records
+ * kept the college has no `collegeKey`: the change it records left the
+ * college as it was, so the college must be read from a later record.
+ */
+type Replaced = Omit<ChangeableChoices, "collegeKey"> & { collegeKey?: string | null };
+
 /** The replaced choices in a stored event, or null if it carries none (it was written before they were kept). */
-function replacedIn(meta: unknown): ChangeableChoices | null {
+function replacedIn(meta: unknown): Replaced | null {
   if (typeof meta !== "object" || meta === null || !("before" in meta)) return null;
   const before: unknown = meta.before;
   if (typeof before !== "object" || before === null) return null;
-  const { employerKey, hideFromCollege, hideFromEmployer, hideFromHomeState } = before as Record<string, unknown>;
+  const { collegeKey, employerKey, hideFromCollege, hideFromEmployer, hideFromHomeState } = before as Record<
+    string,
+    unknown
+  >;
   if (employerKey !== null && typeof employerKey !== "string") return null;
   if (typeof hideFromCollege !== "boolean" || typeof hideFromEmployer !== "boolean") return null;
   if (typeof hideFromHomeState !== "boolean") return null;
-  return { employerKey, hideFromCollege, hideFromEmployer, hideFromHomeState };
+  const choices = { employerKey, hideFromCollege, hideFromEmployer, hideFromHomeState };
+  if (!("collegeKey" in before)) return choices;
+  if (collegeKey !== null && typeof collegeKey !== "string") return null;
+  return { ...choices, collegeKey };
 }
 
 function choicesNow(member: MemberRow): KeepApartFacts {
-  return {
-    collegeKey: orgKey(member.college),
-    ...choicesReplacedBy(member),
-    homeState: member.homeState,
-  };
+  return { ...choicesReplacedBy(member), homeState: member.homeState };
 }
 
 /** The event updateProfile writes. It carries the languages and intent it replaced. */
@@ -132,8 +189,12 @@ export type KeptApart = {
    * nobody apart.
    */
   clearedSince(answererId: string, postedAt: Date): boolean;
-  /** His languages and intent as they stood when a question posted at `postedAt` reached him. */
-  filterFactsAt(answererId: string, postedAt: Date): FilterFacts | null;
+  /**
+   * A member's languages and intent as they stood when a question posted at
+   * `postedAt` reached them: for an answerer, what her filters look at; for
+   * the asker herself, as they were when she posted it.
+   */
+  filterFactsAt(memberId: string, postedAt: Date): FilterFacts | null;
 };
 
 /**
@@ -142,9 +203,10 @@ export type KeptApart = {
  *
  * Choices in force at a moment are read as the choices replaced by the first
  * change after it, or, when there was no change since, the choices as they
- * are now. Each record says what it replaced, so the answer stays right even
- * if a member's row was ever written without a record (as the demo's reset
- * does).
+ * are now. Each record says what it replaced, so a row written without a
+ * record (as the demo's reset does) misjudges only the questions posted
+ * before that write with no recorded change in between, never one posted
+ * after it.
  */
 export async function loadKeptApart(db: Db, people: readonly Party[], since: Date): Promise<KeptApart> {
   const byId = new Map(people.map((party) => [party.member.userId, party]));
@@ -183,7 +245,7 @@ export async function loadKeptApart(db: Db, people: readonly Party[], since: Dat
   }
 
   // Changes since the earliest moment that can matter, oldest first.
-  const changes = new Map<string, { at: Date; replaced: ChangeableChoices }[]>();
+  const changes = new Map<string, { at: Date; replaced: Replaced }[]>();
   const edits = new Map<string, { at: Date; replaced: FilterFacts }[]>();
   const lastCleared = new Map<string, Date>();
   const recorded = await db
@@ -227,13 +289,29 @@ export async function loadKeptApart(db: Db, people: readonly Party[], since: Dat
     return finished !== undefined && finished > postedAt ? finished : postedAt;
   };
 
-  /** This person's choices as they stood at `at`. */
+  /**
+   * This person's choices as they stood at `at`: what the first change after
+   * it replaced, or what they are now if nothing has changed since. The
+   * college comes from the first later record that kept one, because an
+   * older record does not say, and the change it records left the college
+   * as it was.
+   */
   const choicesAt = (id: string, at: Date): KeepApartFacts | null => {
     const party = byId.get(id);
     if (party === undefined) return null;
     const current = choicesNow(party.member);
-    const next = (changes.get(id) ?? []).find((change) => change.at > at);
-    return next === undefined ? current : { ...current, ...next.replaced };
+    const later = (changes.get(id) ?? []).filter((change) => change.at > at);
+    const next = later[0];
+    if (next === undefined) return current;
+    const college = later.find((change) => change.replaced.collegeKey !== undefined)?.replaced.collegeKey;
+    return {
+      ...current,
+      employerKey: next.replaced.employerKey,
+      hideFromCollege: next.replaced.hideFromCollege,
+      hideFromEmployer: next.replaced.hideFromEmployer,
+      hideFromHomeState: next.replaced.hideFromHomeState,
+      collegeKey: college === undefined ? current.collegeKey : college,
+    };
   };
 
   /** Had `ownerId` listed an address of `otherId` by `at`? */
@@ -257,11 +335,11 @@ export async function loadKeptApart(db: Db, people: readonly Party[], since: Dat
       const cleared = lastCleared.get(answererId);
       return cleared !== undefined && cleared > reachedAt(answererId, postedAt);
     },
-    filterFactsAt(answererId, postedAt) {
-      const party = byId.get(answererId);
+    filterFactsAt(memberId, postedAt) {
+      const party = byId.get(memberId);
       if (party === undefined) return null;
-      const at = reachedAt(answererId, postedAt);
-      const next = (edits.get(answererId) ?? []).find((edit) => edit.at > at);
+      const at = reachedAt(memberId, postedAt);
+      const next = (edits.get(memberId) ?? []).find((edit) => edit.at > at);
       return next === undefined ? filterFactsReplacedBy(party.member) : next.replaced;
     },
   };

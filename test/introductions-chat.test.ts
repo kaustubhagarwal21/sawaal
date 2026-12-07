@@ -9,7 +9,7 @@ import {
   toLine,
   type MessageLine,
 } from "@/app/(app)/chat/messages";
-import { feeOffer, paymentLines, refundRule } from "@/app/(app)/chat/money";
+import { feeBackIfYouEnd, feeOffer, paymentLines, refundRule } from "@/app/(app)/chat/money";
 import { APP_NAME } from "@/config/brand";
 import {
   INTRODUCTION_FEE_INR,
@@ -101,11 +101,23 @@ describe("what saying yes costs", () => {
     expect(offer.waiverHint.startsWith(`${WAIVERS_PER_YEAR} introduction`)).toBe(true);
   });
 
-  it("states when the fee comes back, with the numbers from the rules", () => {
+  it("states every case in which the fee comes back, with the numbers from the rules", () => {
     expect(refundRule("Meera")).toBe(
-      `If you pay, the fee comes back automatically if Meera sends no message within ${REFUND_IF_SILENT_DAYS} days of your yes, or withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of it.`,
+      `If you pay, the fee comes back by itself if Meera writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes, ` +
+        `ends the introduction without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, deletes their ` +
+        "account or is removed while you are talking, or if your report about them in this introduction is upheld.",
     );
-    expect(refundRule("")).toContain("if the other person sends no message");
+    expect(refundRule("")).toContain("if the other person writes nothing");
+  });
+});
+
+describe("what she is told before she ends an open conversation", () => {
+  it("says when his fee goes back, without saying whether he paid", () => {
+    expect(feeBackIfYouEnd()).toBe(
+      "If they paid to say yes, the fee goes back to them if you have not written to them since their yes, " +
+        `or if they said yes within the last ${REFUND_IF_WITHDRAWN_HOURS} hours.`,
+    );
+    expect(feeBackIfYouEnd()).not.toMatch(/[!—]/);
   });
 });
 
@@ -126,12 +138,14 @@ describe("what was paid for an introduction", () => {
     });
   });
 
-  it("reminds the payer when the fee would come back while the conversation is open", () => {
+  it("reminds the payer of every case in which the fee comes back while the conversation is open", () => {
     const result = paymentLines([paid], INTRODUCTION, "Meera", true);
     expect(result.paid).toBe(true);
     expect(result.lines).toEqual([
       `You paid Rs ${INTRODUCTION_FEE_INR} on Fri 20 Nov.`,
-      `It comes back automatically if Meera sends no message within ${REFUND_IF_SILENT_DAYS} days of your yes, or withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of it.`,
+      `It comes back by itself if Meera writes nothing for ${REFUND_IF_SILENT_DAYS} days after your yes, ` +
+        `ends the introduction without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, deletes their ` +
+        "account or is removed while you are talking, or if your report about them in this introduction is upheld.",
     ]);
   });
 

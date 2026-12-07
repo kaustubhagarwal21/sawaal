@@ -12,6 +12,7 @@ import { declareSingle, pauseMembership, resumeMembership, setPrivacyChoices } f
 
 import {
   addressCount,
+  afterClearing,
   afterGiving,
   afterWithdrawing,
   canGiveConsent,
@@ -63,12 +64,12 @@ export async function addToAvoidListAction(_previous: FormState, formData: FormD
 }
 
 export async function clearAvoidListAction(): Promise<FormState> {
-  const { db, user, now } = await accountContext();
-  await clearAvoidList(db, user.id, now);
+  const { db, user, member, now } = await accountContext();
+  const cleared = await clearAvoidList(db, user.id, now);
+  // Refused while the list still guards her open question: the server's sentence says why and when.
+  if (!cleared.ok) return problem(cleared.message);
   refresh();
-  return done(
-    "Cleared. Your avoid list is empty. Questions that were already open are no longer shown to you; new ones are, as usual.",
-  );
+  return done(afterClearing(member?.canAnswer ?? false));
 }
 
 /** Withdrawing a consent, or giving it again. The button pressed says which. */
@@ -88,7 +89,8 @@ export async function consentAction(_previous: FormState, formData: FormData): P
   if (choice !== "give") return problem("Choose to withdraw it or to give it.");
 
   if (!canGiveConsent(item, { verification: member.verification, collegeKnown: member.college !== null })) {
-    return problem("A college can be brought across only while verifying, and yours was not.");
+    // In the consent line's words: true whether no college ever came across or one was withdrawn.
+    return problem("No college is held for you. A college can be brought across only while verifying.");
   }
   if (item === "declare:single") {
     // The declaration is dated on the profile as well as in the ledger, so it

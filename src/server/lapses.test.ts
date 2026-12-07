@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import { NO_RESPONSE_LOCKOUT_DAYS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
@@ -6,9 +6,10 @@ import { members, outbox, users } from "@/db/schema";
 import type { Db } from "@/db";
 import { addDays, addHours } from "@/lib/time";
 
-import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
+import { NOW, makeAccount, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
 import { listMessages } from "./chat";
+import { withdrawConsent } from "./consents";
 import { whyCannotAnswer } from "./eligibility";
 import { introduce, myIntroductions, settleLapses } from "./introductions";
 import { isLiveAt, lockoutEndsFor, respondByFor, statusAt } from "./lapses";
@@ -154,5 +155,210 @@ describe("what a lapse costs him", () => {
 
     await settleLapses(db, TIME_UP);
     expect((await memberRow(db, rohit.id)).lockedOutUntil).toEqual(longer);
+  });
+
+  it("is nothing when she paused during his time and is still paused when the lapse is written down", async () => {
+    const { db, ananya, rohit, another } = await offered();
+    expect((await pauseMembership(db, ananya.id, addHours(NOW, 30))).ok).toBe(true);
+
+    expect(await whyCannotAnswer(db, rohit.id, another.id, TIME_UP)).not.toBe("locked_out");
+    expect(await settleLapses(db, TIME_UP)).toBe(1);
+    expect((await memberRow(db, rohit.id)).lockedOutUntil).toBeNull();
+    expect((await lastNoticeTo(db, rohit.id)).body).toContain("could not be shown to you for part of that time");
+  });
+});
+
+describe("what a lapse costs him is judged on his time alone", () => {
+  type World = Awaited<ReturnType<typeof offered>>;
+
+  /**
+   * Everything he can observe about the lapse: whether he may answer before
+   * and after it is written down, the lockout on his row, every notice he is
+   * sent and his list of introductions. `meanwhile` is what happens to her
+   * after his time ran out and before the job writes the lapse.
+   */
+  async function whatHeSees(meanwhile: (world: World) => Promise<void>) {
+    const world = await offered();
+    const { db, rohit, another } = world;
+    await meanwhile(world);
+    const jobRuns = addHours(TIME_UP, 3);
+
+    const beforeTheJob = await whyCannotAnswer(db, rohit.id, another.id, jobRuns);
+    expect(await settleLapses(db, jobRuns)).toBe(1);
+    const afterTheJob = await whyCannotAnswer(db, rohit.id, another.id, addHours(jobRuns, 1));
+    const notices = await db.select().from(outbox).where(eq(outbox.toUserId, rohit.id)).orderBy(asc(outbox.id));
+    const [line] = await myIntroductions(db, rohit.id, addHours(jobRuns, 1));
+    return {
+      beforeTheJob,
+      afterTheJob,
+      lockedOutUntil: (await memberRow(db, rohit.id)).lockedOutUntil,
+      notices: notices.map((notice) => `${notice.subject}: ${notice.body}`),
+      // Ids are made afresh in each world; everything else must match.
+      line: { ...line, id: "the same in both" },
+    };
+  }
+
+  const AFTER_HIS_TIME = addHours(TIME_UP, 1);
+
+  it("locks him out when she could be seen for the whole of his time", async () => {
+    const seen = await whatHeSees(async () => {});
+    expect(seen.beforeTheJob).toBe("locked_out");
+    expect(seen.afterTheJob).toBe("locked_out");
+    expect(seen.lockedOutUntil).toEqual(lockoutEndsFor(NOW));
+    expect(seen.notices[seen.notices.length - 1]).toContain(`cannot write new answers for ${NO_RESPONSE_LOCKOUT_DAYS} days`);
+    expect(seen.notices.join(" ")).not.toContain("part of that time");
+  });
+
+  it.each([
+    [
+      "pauses",
+      async ({ db, ananya }: World) => {
+        expect((await pauseMembership(db, ananya.id, AFTER_HIS_TIME)).ok).toBe(true);
+      },
+    ],
+    [
+      "is hidden by a report",
+      async ({ db, ananya, imran }: World) => {
+        const filed = await reportMember(
+          db,
+          imran.id,
+          { subjectId: ananya.id, category: "fake_or_impersonation", details: "" },
+          AFTER_HIS_TIME,
+        );
+        if (!filed.ok || !filed.hiddenNow) throw new Error("the report should have hidden her");
+      },
+    ],
+    [
+      "is suspended",
+      async ({ db, ananya, imran }: World) => {
+        const founder = await makeAccount(db, { role: "founder" });
+        const filed = await reportMember(db, imran.id, { subjectId: ananya.id, category: "harassment", details: "" }, AFTER_HIS_TIME);
+        if (!filed.ok) throw new Error(filed.message);
+        expect((await resolveReport(db, founder.id, filed.reportId, "suspended", addHours(AFTER_HIS_TIME, 1))).ok).toBe(true);
+      },
+    ],
+  ] as const)("shows him exactly the same when she %s after his time ran out", async (_, meanwhile) => {
+    const inView = await whatHeSees(async () => {});
+    expect(await whatHeSees(meanwhile)).toEqual(inView);
+  });
+
+  const INSIDE_HIS_TIME = addHours(NOW, 10);
+
+  /** Back in view before his time ends. (The factories give her no consents, so this is written directly.) */
+  async function backInView(db: Db, userId: string) {
+    await db.update(members).set({ status: "active", hiddenPendingReview: false }).where(eq(members.userId, userId));
+  }
+
+  /** Each way of going out of view the product records, inside his time, and back before it ended. */
+  const OUT_OF_VIEW_INSIDE_HIS_TIME = [
+    [
+      "paused",
+      async ({ db, ananya }: World) => {
+        expect((await pauseMembership(db, ananya.id, INSIDE_HIS_TIME)).ok).toBe(true);
+        await backInView(db, ananya.id);
+      },
+    ],
+    [
+      "withdrew a consent her profile depends on",
+      async ({ db, ananya }: World) => {
+        expect(await withdrawConsent(db, ananya.id, "declare:single", INSIDE_HIS_TIME)).toEqual({ paused: true });
+        await backInView(db, ananya.id);
+      },
+    ],
+    [
+      "was hidden by a report",
+      async ({ db, ananya, imran }: World) => {
+        const founder = await makeAccount(db, { role: "founder" });
+        const filed = await reportMember(
+          db,
+          imran.id,
+          { subjectId: ananya.id, category: "fake_or_impersonation", details: "" },
+          INSIDE_HIS_TIME,
+        );
+        if (!filed.ok || !filed.hiddenNow) throw new Error("the report should have hidden her");
+        expect((await resolveReport(db, founder.id, filed.reportId, "dismissed", addHours(INSIDE_HIS_TIME, 2))).ok).toBe(true);
+      },
+    ],
+  ] as const;
+
+  /** What she may do after his time ran out, before the lapse is written down. */
+  const AFTER_IT = {
+    "pauses again": async ({ db, ananya }: World) => {
+      expect((await pauseMembership(db, ananya.id, AFTER_HIS_TIME)).ok).toBe(true);
+    },
+    "is hidden by a report": async ({ db, ananya, imran }: World) => {
+      const filed = await reportMember(
+        db,
+        imran.id,
+        { subjectId: ananya.id, category: "fake_or_impersonation", details: "" },
+        AFTER_HIS_TIME,
+      );
+      if (!filed.ok || !filed.hiddenNow) throw new Error("the report should have hidden her");
+    },
+    "is suspended": async ({ db, ananya, imran }: World) => {
+      const founder = await makeAccount(db, { role: "founder" });
+      const filed = await reportMember(db, imran.id, { subjectId: ananya.id, category: "harassment", details: "" }, AFTER_HIS_TIME);
+      if (!filed.ok) throw new Error(filed.message);
+      expect((await resolveReport(db, founder.id, filed.reportId, "suspended", addHours(AFTER_HIS_TIME, 1))).ok).toBe(true);
+    },
+  } as const;
+
+  function expectWaived(seen: Awaited<ReturnType<typeof whatHeSees>>) {
+    expect(seen.beforeTheJob).not.toBe("locked_out");
+    expect(seen.afterTheJob).not.toBe("locked_out");
+    expect(seen.lockedOutUntil).toBeNull();
+    expect(seen.notices[seen.notices.length - 1]).toContain("could not be shown to you for part of that time");
+  }
+
+  it.each(OUT_OF_VIEW_INSIDE_HIS_TIME)(
+    "waives the lockout when she %s inside his time, and still does when she pauses again after it",
+    async (_, inside) => {
+      const waived = await whatHeSees(inside);
+      expectWaived(waived);
+      const pausedAgain = await whatHeSees(async (world) => {
+        await inside(world);
+        await AFTER_IT["pauses again"](world);
+      });
+      expect(pausedAgain).toEqual(waived);
+    },
+  );
+
+  it.each(Object.entries(AFTER_IT))(
+    "keeps the waiver she earned him by pausing inside his time when she %s after it",
+    async (_, later) => {
+      const [, pausedInside] = OUT_OF_VIEW_INSIDE_HIS_TIME[0];
+      const waived = await whatHeSees(pausedInside);
+      expectWaived(waived);
+      expect(
+        await whatHeSees(async (world) => {
+          await pausedInside(world);
+          await later(world);
+        }),
+      ).toEqual(waived);
+    },
+  );
+
+  it("counts only her own going out of view, and only inside his time", async () => {
+    const inView = await whatHeSees(async () => {});
+    const noise = await whatHeSees(async (world) => {
+      const { db, ananya, imran } = world;
+      // Before she introduced herself, and back in view by then.
+      expect((await pauseMembership(db, ananya.id, addHours(NOW, -5))).ok).toBe(true);
+      await backInView(db, ananya.id);
+      // Inside his time: a consent her profile does not depend on, a report of
+      // hers that hid someone else, and someone else pausing.
+      expect(await withdrawConsent(db, ananya.id, "email:product_news", INSIDE_HIS_TIME)).toEqual({ paused: false });
+      const filed = await reportMember(
+        db,
+        ananya.id,
+        { subjectId: imran.id, category: "fake_or_impersonation", details: "" },
+        INSIDE_HIS_TIME,
+      );
+      if (!filed.ok || !filed.hiddenNow) throw new Error("her report should have hidden him");
+      expect((await pauseMembership(db, imran.id, INSIDE_HIS_TIME)).ok).toBe(true);
+      // Then out of view after his time, which overwrites the latest moment stored.
+      await AFTER_IT["pauses again"](world);
+    });
+    expect(noise).toEqual(inView);
   });
 });

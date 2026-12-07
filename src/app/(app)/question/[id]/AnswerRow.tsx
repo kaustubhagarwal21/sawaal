@@ -23,8 +23,7 @@ import {
   answerState,
   canAskFollowup,
   canIntroduce,
-  followupStatus,
-  followupStatusSentence,
+  followupLine,
   introductionLinkLabel,
   isRead,
   justMarked,
@@ -81,7 +80,7 @@ export function AnswerRow({
       <Written ruled className="mt-1 pr-4">
         {answer.text}
       </Written>
-      {answer.followup ? <FollowupExchange followup={answer.followup} now={now} /> : null}
+      {answer.followup ? <FollowupExchange followup={answer.followup} takenBack={answer.takenBack} now={now} /> : null}
       {note ? <p className="pencil mt-2 pr-4">{note}</p> : null}
       {state === "introduced" && answer.introduction ? (
         <p className="mt-1">
@@ -123,8 +122,16 @@ function WriterLine({ answer, firstName }: { answer: AnswerForAsker; firstName: 
   );
 }
 
-function FollowupExchange({ followup, now }: { followup: NonNullable<AnswerForAsker["followup"]>; now: Date }) {
-  const sentence = followupStatusSentence(followupStatus(followup, now));
+function FollowupExchange({
+  followup,
+  takenBack,
+  now,
+}: {
+  followup: NonNullable<AnswerForAsker["followup"]>;
+  takenBack: boolean;
+  now: Date;
+}) {
+  const sentence = followupLine(followup, takenBack, now);
   return (
     <div className="mt-3 pr-4">
       <p className="pencil">Your follow-up</p>
@@ -157,8 +164,9 @@ function Actions({
   now: Date;
 }) {
   const blockReport = <BlockReport target={{ kind: "member", memberId: answer.answererId }} />;
-  // An answer that went back to its writer can no longer be decided on or tagged.
-  if (state === "timed_out") return <div className="mt-3 pb-2">{blockReport}</div>;
+  // An answer that went back to its writer, or that he took back, can no
+  // longer be decided on, tagged, followed up or introduced through.
+  if (state === "timed_out" || state === "taken_back") return <div className="mt-3 pb-2">{blockReport}</div>;
 
   const mayIntroduce = canIntroduce(answer, introductionsLeft);
   const mayFollowUp = canAskFollowup(answer);
@@ -176,7 +184,8 @@ function Actions({
         </div>
       ) : null}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <TagDisclosure answerId={answer.answerId} tags={answer.tags} />
+        {/* Her tags are fixed once she decides, so the toggles are offered only before that (the server refuses after). */}
+        {state === "undecided" ? <TagDisclosure answerId={answer.answerId} tags={answer.tags} /> : null}
         {answer.profileOpen ? (
           <ButtonLink href={`/person/${answer.answererId}`} variant="quiet" small>
             Open profile
@@ -295,8 +304,9 @@ function FollowupDisclosure({ answerId }: { answerId: string }) {
 }
 
 /**
- * One-tap tags. Each tap sends only the tag tapped; the server turns it on or
- * off against the tags it holds and keeps the others as they were.
+ * One-tap tags, offered only while she has not decided on the answer. Each
+ * tap sends only the tag tapped; the server turns it on or off against the
+ * tags it holds and keeps the others as they were.
  */
 function TagDisclosure({ answerId, tags }: { answerId: string; tags: readonly string[] }) {
   return (
@@ -311,7 +321,8 @@ function TagDisclosure({ answerId, tags }: { answerId: string; tags: readonly st
         </div>
         <p className="pencil mt-2">
           Writers never see who tagged what. Tags reach a writer only in their private Readout, added up across
-          readers, and only once at least {TAG_SUPPRESSION_MIN} different readers have tagged their answers.
+          readers, and only once at least {TAG_SUPPRESSION_MIN} different readers have tagged their answers. You can
+          change your tags until you keep, pass or introduce yourself; after that they stay as they are.
         </p>
       </ActionForm>
     </details>

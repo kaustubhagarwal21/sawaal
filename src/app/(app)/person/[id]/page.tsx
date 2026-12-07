@@ -37,9 +37,9 @@ async function Person({ params }: { params: PageProps<"/person/[id]">["params"] 
   if (!looksLikeId(id)) notFound();
 
   // Every profile this member may not see is not found, whatever the
-  // reason. A page that said "you blocked this person" would let a writer who
-  // blocked an unnamed asker through his answer try ids until it confirmed
-  // who she was.
+  // reason. A page that said "you blocked this person" would let a writer
+  // with a block made through his answer before he was told who asked (as
+  // such a block once could be) try ids until it confirmed who she was.
   const view = await getProfileFor(db, member.userId, id, now, { recordView: true });
   if (!view) notFound();
 
@@ -61,8 +61,10 @@ async function Person({ params }: { params: PageProps<"/person/[id]">["params"] 
   }
 
   // The writer of an answer acts against the person who asked it through his
-  // own answer, so the menu never needs that person's id (see BlockReport).
-  const answerId = await myAnswerIntroducedBy(db, member.userId, id);
+  // own answer, so a report carries the introduction it came from (see
+  // BlockReport). Only an introduction that still names her to him counts, so
+  // Block on this page always blocks the person it shows.
+  const answerId = await myAnswerIntroducedBy(db, member.userId, id, now);
   const target: BlockReportTarget = answerId ? { kind: "answer", answerId } : { kind: "member", memberId: id };
 
   return (

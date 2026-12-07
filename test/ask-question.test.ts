@@ -9,6 +9,7 @@ import {
   canIntroduce,
   filtersInWords,
   firstAnswerSentence,
+  followupLine,
   followupStatus,
   followupStatusSentence,
   followupTextFrom,
@@ -59,6 +60,7 @@ function anAnswer(overrides: Partial<AnswerForAsker> = {}): AnswerForAsker {
     decision: null,
     decidedAt: null,
     timedOut: false,
+    takenBack: false,
     tags: [],
     followup: null,
     introduction: null,
@@ -79,16 +81,25 @@ describe("where an answer stands", () => {
     expect(answerState(anAnswer({ decision: "keep", timedOut: true }))).toBe("kept");
   });
 
+  it("is taken back once its writer took it back, kept, passed or undecided, but never once she introduced herself", () => {
+    expect(answerState(anAnswer({ takenBack: true }))).toBe("taken_back");
+    expect(answerState(anAnswer({ decision: "keep", takenBack: true }))).toBe("taken_back");
+    expect(answerState(anAnswer({ decision: "pass", takenBack: true }))).toBe("taken_back");
+    expect(answerState(anAnswer({ decision: "introduce", takenBack: true }))).toBe("introduced");
+  });
+
   it("counts only the answers still waiting for her decision", () => {
     const answers = [
       anAnswer(),
       anAnswer({ decision: "keep" }),
       anAnswer({ timedOut: true }),
       anAnswer({ decision: "pass" }),
+      anAnswer({ takenBack: true }),
       anAnswer(),
     ];
     expect(undecidedCount(answers)).toBe(2);
     expect(undecidedCount([])).toBe(0);
+    expect(questionSettled({ acceptingAnswers: false, answers: [anAnswer({ takenBack: true })] })).toBe(true);
   });
 
   it("is read once it has been opened or decided on", () => {
@@ -134,6 +145,12 @@ describe("what she may do with an answer", () => {
     expect(canIntroduce(anAnswer({ timedOut: true }), 1)).toBe(false);
   });
 
+  it("offers nothing on an answer its writer took back, even while she can still see him another way", () => {
+    expect(canIntroduce(anAnswer({ takenBack: true }), 1)).toBe(false);
+    expect(canIntroduce(anAnswer({ decision: "keep", takenBack: true }), 1)).toBe(false);
+    expect(canAskFollowup(anAnswer({ decision: "keep", takenBack: true }))).toBe(false);
+  });
+
   it("allows one follow-up, only on a kept answer, while the keep lasts", () => {
     const followup = { text: "What happened next?", askedAt: NOW, reply: null, repliedAt: null };
     expect(canAskFollowup(anAnswer({ decision: "keep" }))).toBe(true);
@@ -169,6 +186,15 @@ describe("the follow-up", () => {
     expect(followupStatusSentence({ kind: "waiting", until })).toContain(formatDayAndTime(until));
     expect(followupStatusSentence({ kind: "expired" })).toBe(`No reply came within ${FOLLOWUP_REPLY_HOURS} hours.`);
     expect(followupStatusSentence({ kind: "replied" })).toBeNull();
+  });
+
+  it("no longer says a reply may come once its writer took the answer back", () => {
+    const soon = addHours(NOW, 1);
+    expect(followupLine(asked, false, soon)).toBe(followupStatusSentence(followupStatus(asked, soon)));
+    expect(followupLine(asked, true, soon)).toBe("No reply will come: its writer took the answer back.");
+    // A reply sent before he took it back is still hers to read, with nothing said under it.
+    const replied = { ...asked, reply: "We stayed for the sunrise.", repliedAt: addHours(NOW, 2) };
+    expect(followupLine(replied, true, soon)).toBeNull();
   });
 
   it("takes a preset by its place in the list, or her own words", () => {
@@ -219,6 +245,14 @@ describe("what she is told about an introduction", () => {
 describe("the note under an answer", () => {
   it("says an answer that timed out can no longer be used", () => {
     expect(answerNote(anAnswer({ timedOut: true }), null)).toMatch(/^Not read in time/);
+  });
+
+  it("says its writer took an answer back, never that it was not read in time", () => {
+    for (const decision of [null, "keep", "pass"] as const) {
+      const note = answerNote(anAnswer({ decision, takenBack: true, profileOpen: false }), null);
+      expect(note).toBe("Its writer took this answer back. You can still read it, but nothing more can be done with it.");
+      expect(note).not.toMatch(PRONOUNS);
+    }
   });
 
   it("says a passed answer's writer learns only that it was read", () => {

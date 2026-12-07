@@ -1,20 +1,28 @@
-import { eq } from "drizzle-orm";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { FAIR_DRAW_HOURS } from "@/config/rules";
+import { ANSWERS_PER_QUESTION, FAIR_DRAW_HOURS, QUESTION_OPEN_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
-import { blocks, events, members } from "@/db/schema";
+import { avoidList, blocks, events, members, questions } from "@/db/schema";
 import type { WhoMayAnswer } from "@/lib/eligibility";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
-import { employerKeyOf, keptApartOnQuestion } from "./apart";
-import { addToAvoidList, clearAvoidList } from "./avoid";
+import { deleteMyAccount } from "./account";
+import { collegeKeyOf, employerKeyOf, keptApartOnQuestion } from "./apart";
+import { addToAvoidList, avoidListSize, clearAvoidList } from "./avoid";
+import { recordConsent, withdrawConsent } from "./consents";
 import { countEligible, eligibleAnswerers, openQuestionsFor, whyCannotAnswer } from "./eligibility";
 import { findMember } from "./facts";
 import { CANNOT_MEET_MESSAGE, introduce } from "./introductions";
-import { setPrivacyChoices, updateProfile, type PrivacyChoices } from "./members";
+import { setPrivacyChoices, startMembership, updateProfile, type PrivacyChoices } from "./members";
+import { closeQuestion } from "./questions";
+import { importFromElitmus } from "./verification";
 import { profileAccess, whoCanSeeMe } from "./visibility";
 
 /** Posted a day and an hour before NOW, so the fair draw is over and anyone eligible may answer. */
@@ -46,6 +54,16 @@ async function expectChecksAgree(db: Db, answererId: string, questionIds: string
     expect((await whyCannotAnswer(db, answererId, questionId, at)) === null).toBe(shown.includes(questionId));
   }
 }
+
+/** Everything he can find out about these questions by looking: which he is shown, and what each answer attempt would meet. */
+async function whatHeSees(db: Db, answererId: string, questionIds: string[], at: Date) {
+  return {
+    shown: await shownTo(db, answererId, at),
+    refusals: await Promise.all(questionIds.map((questionId) => whyCannotAnswer(db, answererId, questionId, at))),
+  };
+}
+
+const RV = "RV College of Engineering";
 
 describe("an answerer's own changes never change the open questions he is shown", () => {
   it("adding her address to his avoid list leaves them as they were; her next question is kept from him", async () => {
@@ -203,6 +221,93 @@ describe("an asker's own changes apply to the questions she posts after them", (
   });
 });
 
+describe("an asker cannot clear her avoid list while her question is open", () => {
+  it("refuses her in the same words whoever she listed, and her question stays kept from the man she listed", async () => {
+    // Two worlds that differ only in whom she listed.
+    const results = [];
+    for (const listed of ["ex@example.com", "nobody-here@example.com"]) {
+      const db = await createTestDb();
+      const ananya = await makeAsker(db);
+      const ex = await makeAnswerer(db, { email: "ex@example.com" });
+      await addToAvoidList(db, ananya.id, [listed], addDays(POSTED, -1));
+      const question = await makeQuestion(db, ananya.id, { openedAt: POSTED });
+      const before = await whatHeSees(db, ex.id, [question.id], NOW);
+
+      results.push(await clearAvoidList(db, ananya.id, NOW));
+
+      expect(await whatHeSees(db, ex.id, [question.id], NOW)).toEqual(before);
+      expect(await avoidListSize(db, ananya.id)).toBe(1);
+      expect(await db.select().from(events)).toEqual([]);
+    }
+    expect(results[0]).toMatchObject({ ok: false, error: "question_open" });
+    expect(results[1]).toEqual(results[0]);
+  });
+
+  it("refuses her while her question has all its answers and its days are not over, because a place opens again if an answer is removed", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    const question = await makeQuestion(db, ananya.id, { openedAt: POSTED });
+    for (let written = 0; written < ANSWERS_PER_QUESTION; written += 1) {
+      await makeAnswer(db, question.id, (await makeAnswerer(db)).id, { createdAt: addHours(POSTED, 1) });
+    }
+
+    expect(await clearAvoidList(db, ananya.id, NOW)).toMatchObject({ ok: false, error: "question_open" });
+  });
+
+  it("lets her clear it once she has closed her question; the next question she posts reaches the man she had listed", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const ex = await makeAnswerer(db, { email: "ex@example.com" });
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    const question = await makeQuestion(db, ananya.id, { openedAt: POSTED });
+
+    expect((await closeQuestion(db, ananya.id, question.id, NOW)).ok).toBe(true);
+    expect(await clearAvoidList(db, ananya.id, NOW)).toEqual({ ok: true });
+
+    expect(await avoidListSize(db, ananya.id)).toBe(0);
+    const self = await findMember(db, ananya.id);
+    if (self === null) throw new Error("Ananya is missing.");
+    expect((await eligibleAnswerers(db, self, ANYONE, LATER)).map((member) => member.userId)).toEqual([ex.id]);
+  });
+
+  it("lets her clear it once her question's days are over, although it is still marked open", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    await makeQuestion(db, ananya.id, { openedAt: POSTED });
+    const over = addDays(POSTED, QUESTION_OPEN_DAYS);
+
+    expect(await clearAvoidList(db, ananya.id, addHours(over, -1))).toMatchObject({ ok: false, error: "question_open" });
+    expect(await clearAvoidList(db, ananya.id, over)).toEqual({ ok: true });
+    expect(await avoidListSize(db, ananya.id)).toBe(0);
+  });
+
+  it("still lets her add to it while her question is open, for the questions she posts next", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await makeQuestion(db, ananya.id, { openedAt: POSTED });
+
+    expect(await addToAvoidList(db, ananya.id, ["ex@example.com"], NOW)).toBe(1);
+  });
+
+  it("lets her clear addresses that were all added after her question was posted, since they never applied to it", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const ex = await makeAnswerer(db, { email: "ex@example.com" });
+    const question = await makeQuestion(db, ananya.id, { openedAt: POSTED });
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], NOW);
+    const before = await whatHeSees(db, ex.id, [question.id], LATER);
+
+    expect(await clearAvoidList(db, ananya.id, LATER)).toEqual({ ok: true });
+
+    expect(await whatHeSees(db, ex.id, [question.id], LATER)).toEqual(before);
+    // One address from before the question is enough to guard it.
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    expect(await clearAvoidList(db, ananya.id, LATER)).toMatchObject({ ok: false, error: "question_open" });
+  });
+});
+
 describe("the live count on the ask screen", () => {
   it("does not move when she adds an address, ticks a box or types an employer", async () => {
     const db = await createTestDb();
@@ -266,7 +371,7 @@ describe("an introduction is judged by the same rule", () => {
 });
 
 describe("a profile is opened and closed by what happens on a question, and by blocks, never by a later choice", () => {
-  it("leaves her view of his profile, and his Seen-by line, as they were when either changes a choice; a block ends both", async () => {
+  it("leaves her view of his profile, and his Seen-by line, as they were when either changes a choice; a block ends her view", async () => {
     const db = await createTestDb();
     const ananya = await makeAsker(db, { email: "ananya@example.com" });
     const rohit = await makeAnswerer(db, { email: "rohit@example.com" });
@@ -286,14 +391,16 @@ describe("a profile is opened and closed by what happens on a question, and by b
 
     await db.insert(blocks).values({ blockerId: rohit.id, blockedId: ananya.id, at: LATER });
     expect(await profileAccess(db, ananya.id, rohit.id, LATER)).toBe("none");
-    expect(await whoCanSeeMe(db, rohit.id, LATER)).toEqual([]);
+    // His line does not name her, so it stays as it was. If it went, a block between him and someone he knows by
+    // name would tell him whether this question was hers (see the two worlds in visibility.test.ts).
+    expect(await whoCanSeeMe(db, rohit.id, LATER)).toEqual(seen);
   });
 });
 
 describe("the record of a change of choices", () => {
-  it("keeps the choices it replaced, with the employer only as a keyed hash of its key", async () => {
+  it("keeps the choices it replaced, with the college and the employer only as keyed hashes of their keys", async () => {
     const db = await createTestDb();
-    const rohit = await makeAnswerer(db, { employer: "Infosys Limited", hideFromEmployer: true });
+    const rohit = await makeAnswerer(db, { college: RV, employer: "Infosys Limited", hideFromEmployer: true });
 
     await setPrivacyChoices(db, rohit.id, { ...NOTHING_TICKED, hideFromHomeState: true, employer: "TCS" }, NOW);
 
@@ -303,15 +410,138 @@ describe("the record of a change of choices", () => {
       hideFromEmployer: false,
       hideFromHomeState: true,
       before: {
+        collegeKey: collegeKeyOf(RV),
         employerKey: employerKeyOf("Infosys"),
         hideFromCollege: false,
         hideFromEmployer: true,
         hideFromHomeState: false,
       },
     });
-    expect(JSON.stringify(row.meta)).not.toMatch(/infosys|tcs|tata/i);
+    expect(JSON.stringify(row.meta)).not.toMatch(/infosys|tcs|tata|RV College|Engineering/i);
     expect(employerKeyOf("Infosys")).toBe(employerKeyOf("INFOSYS LTD."));
     expect(employerKeyOf("")).toBeNull();
+    expect(collegeKeyOf("R.V. College of Engineering")).toBe(collegeKeyOf(RV));
+    // Made the same way, but never equal: a college is not compared with an employer.
+    expect(collegeKeyOf(RV)).not.toBe(employerKeyOf(RV));
+    expect(collegeKeyOf(null)).toBeNull();
+  });
+});
+
+describe("withdrawing the college consent is a change of choices like any other", () => {
+  it.each([
+    ["she is from his college and keeps apart from it", { college: RV, hideFromCollege: true }, {}],
+    ["she is from his college and he keeps apart from it", { college: RV }, { hideFromCollege: true }],
+    ["she is from his college and neither keeps apart from it", { college: RV }, {}],
+    ["she is from another college", { college: "BMS College of Engineering", hideFromCollege: true }, { hideFromCollege: true }],
+  ] as const)("he withdraws while %s: every question he is shown or refused stays as it was", async (_, her, his) => {
+    // Each case is one world; whoever the asker is, his withdrawal must change nothing he can see.
+    const db = await createTestDb();
+    const priya = await makeAsker(db, her);
+    const meera = await makeAsker(db);
+    const rohit = await makeAnswerer(db, { college: RV, ...his });
+    const ids = [
+      (await makeQuestion(db, priya.id, { openedAt: POSTED })).id,
+      (await makeQuestion(db, meera.id, { openedAt: POSTED })).id,
+    ];
+    const before = await whatHeSees(db, rohit.id, ids, NOW);
+
+    expect(await withdrawConsent(db, rohit.id, "import:college", NOW)).toEqual({ paused: false });
+
+    expect(await whatHeSees(db, rohit.id, ids, NOW)).toEqual(before);
+    await expectChecksAgree(db, rohit.id, ids, LATER);
+  });
+
+  it("she withdraws: her open question stays kept from the classmates it was kept from, in every check and in an introduction", async () => {
+    const db = await createTestDb();
+    const priya = await makeAsker(db, { college: RV, hideFromCollege: true });
+    const rohit = await makeAnswerer(db, { college: RV });
+    const karthik = await makeAnswerer(db, { college: RV });
+    const question = await makeQuestion(db, priya.id, { openedAt: POSTED });
+    // Written directly: he could never have answered through the product.
+    const fromKarthik = await makeAnswer(db, question.id, karthik.id, { createdAt: addHours(POSTED, 1) });
+    expect(await shownTo(db, rohit.id, NOW)).toEqual([]);
+
+    expect(await withdrawConsent(db, priya.id, "import:college", NOW)).toEqual({ paused: false });
+
+    expect(await shownTo(db, rohit.id, LATER)).toEqual([]);
+    expect(await whyCannotAnswer(db, rohit.id, question.id, LATER)).toBe("not_eligible");
+    expect(await keptApartOnQuestion(db, question.id, priya.id, karthik.id)).toBe(true);
+    expect(await introduce(db, priya.id, fromKarthik.id, "", LATER)).toEqual({
+      ok: false,
+      error: "blocked",
+      message: CANNOT_MEET_MESSAGE,
+    });
+
+    // A question she posts afterwards is judged without the college she withdrew.
+    const self = await findMember(db, priya.id);
+    if (self === null) throw new Error("Priya is missing.");
+    const reached = (await eligibleAnswerers(db, self, ANYONE, LATER)).map((member) => member.userId);
+    expect(reached.sort()).toEqual([rohit.id, karthik.id].sort());
+  });
+
+  it("judges a question posted after he withdraws without the college he withdrew", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, { college: RV, hideFromCollege: true });
+    await withdrawConsent(db, rohit.id, "import:college", NOW);
+
+    const classmate = await makeAsker(db, { college: RV, hideFromCollege: true });
+    const next = await makeQuestion(db, classmate.id, { openedAt: LATER });
+    expect(await shownTo(db, rohit.id, AFTER_LATER_DRAW)).toEqual([next.id]);
+  });
+
+  it("records what it replaced in the same record as any change of choices, with the college only as a keyed hash", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, {
+      college: RV,
+      showCollege: true,
+      hideFromCollege: true,
+      employer: "Infosys",
+      hideFromHomeState: true,
+    });
+
+    await withdrawConsent(db, rohit.id, "import:college", NOW);
+
+    const recorded = await db.select().from(events).where(eq(events.type, "privacy_choices_set"));
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ userId: rohit.id, at: NOW });
+    expect(recorded[0].meta).toEqual({
+      hideFromCollege: false,
+      hideFromEmployer: false,
+      hideFromHomeState: true,
+      collegeWithdrawn: true,
+      before: {
+        collegeKey: collegeKeyOf(RV),
+        employerKey: employerKeyOf("Infosys"),
+        hideFromCollege: true,
+        hideFromEmployer: false,
+        hideFromHomeState: true,
+      },
+    });
+    expect(JSON.stringify(recorded[0].meta)).not.toMatch(/RV College|Engineering|Infosys/i);
+  });
+
+  it("reads a record written before records kept the college: its ticks count, and the college comes from the next record that kept one", async () => {
+    const db = await createTestDb();
+    const priya = await makeAsker(db, { college: RV });
+    const rohit = await makeAnswerer(db, { college: RV, hideFromCollege: true });
+    const question = await makeQuestion(db, priya.id, { openedAt: POSTED });
+    // An untick saved before the college was kept in records: its record says nothing about the college.
+    await db.update(members).set({ hideFromCollege: false }).where(eq(members.userId, rohit.id));
+    await db.insert(events).values({
+      type: "privacy_choices_set",
+      userId: rohit.id,
+      at: addHours(POSTED, 1),
+      meta: {
+        ...NOTHING_TICKED,
+        before: { employerKey: null, hideFromCollege: true, hideFromEmployer: false, hideFromHomeState: false },
+      },
+    });
+    expect(await shownTo(db, rohit.id, NOW)).toEqual([]);
+
+    await withdrawConsent(db, rohit.id, "import:college", NOW);
+
+    expect(await shownTo(db, rohit.id, NOW)).toEqual([]);
+    expect(await whyCannotAnswer(db, rohit.id, question.id, NOW)).toBe("not_eligible");
   });
 });
 
@@ -344,5 +574,247 @@ describe("her filters are applied to him as he was when the question reached him
       requireSharedLanguage: true,
     });
     expect(await whyCannotAnswer(db, rohit.id, next.id, AFTER_LATER_DRAW)).toBe("not_eligible");
+  });
+});
+
+// ------------------------------------------- every write to what the rule reads
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/**
+ * What the judge reads, table by table: a member's choices and the facts her
+ * filters look at, the avoid list, and the addresses a person is known by.
+ * Deleting a whole account (users) or profile (members) counts as a write.
+ */
+const READ_BY_THE_RULE: Record<string, readonly string[] | "every column"> = {
+  members: ["college", "employer", "homeState", "hideFromCollege", "hideFromEmployer", "hideFromHomeState", "languages", "intent"],
+  avoidList: "every column",
+  users: ["email"],
+  elitmusDirectory: ["email", "claimedBy"],
+};
+
+/** The product's own source files: not its tests, and not the demo, which apart.ts names as outside the list. */
+function productFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return full === path.join(ROOT, "src", "demo") ? [] : productFiles(full);
+    return /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name) ? [full] : [];
+  });
+}
+
+/** The text between the bracket that opens at `open` and the one that closes it, skipping brackets inside strings. */
+function bracketed(text: string, open: number): string {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let at = open; at < text.length; at += 1) {
+    const char = text[at];
+    if (quote !== null) {
+      if (char === "\\") at += 1;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+    } else if (char === "(") {
+      depth += 1;
+    } else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return text.slice(open + 1, at);
+    }
+  }
+  throw new Error("A bracket is never closed.");
+}
+
+/**
+ * Every statement in the product's code that writes what the judge reads, as
+ * "file: insert members (fields)". It reads the source rather than running
+ * it, so a write added anywhere later shows up here until it is recorded and
+ * listed.
+ */
+function writesToWhatTheRuleReads(): string[] {
+  const found: string[] = [];
+  for (const file of productFiles(path.join(ROOT, "src"))) {
+    const text = readFileSync(file, "utf8");
+    const where = path.relative(ROOT, file).split(path.sep).join("/");
+    for (const match of text.matchAll(/\.(insert|update|delete)\((members|avoidList|users|elitmusDirectory)\)/g)) {
+      const [, verb, table] = match;
+      const read = READ_BY_THE_RULE[table];
+      if (verb === "delete" || read === "every column") {
+        found.push(`${where}: ${verb} ${table}`);
+        continue;
+      }
+      const after = text.slice(match.index + match[0].length);
+      const call = /^\s*\.(set|values)\(/.exec(after);
+      if (call === null) throw new Error(`${where}: cannot find what "${match[0]}" writes.`);
+      const written = bracketed(after, call[0].length - 1);
+      const fields = read.filter((field) => new RegExp(`(?:^|[{,(])\\s*${field}\\s*(?=[:,})]|$)`).test(written));
+      if (fields.length > 0) found.push(`${where}: ${verb} ${table} (${[...fields].sort().join(", ")})`);
+    }
+  }
+  return found.sort();
+}
+
+/** The records the judge reads for one member, oldest first, with what each says it replaced. */
+async function recordsOf(db: Db, userId: string) {
+  const rows = await db
+    .select()
+    .from(events)
+    .where(
+      and(
+        eq(events.userId, userId),
+        inArray(events.type, ["privacy_choices_set", "profile_updated", "avoid_list_cleared"]),
+      ),
+    )
+    .orderBy(asc(events.id));
+  return rows.map((row) => ({ type: row.type, at: row.at, before: (row.meta as { before?: unknown } | null)?.before }));
+}
+
+describe("every place that writes what the rule reads", () => {
+  it("is one of the places apart.ts lists, each of which is tested below", () => {
+    expect(writesToWhatTheRuleReads()).toEqual(
+      [
+        // createAccount: the sign-in address, written once and never changed.
+        "src/server/auth/accounts.ts: insert users (email)",
+        // deleteMyAccount: the account goes, with its list and its questions.
+        "src/server/account.ts: delete users",
+        // addToAvoidList and clearAvoidList.
+        "src/server/avoid.ts: insert avoidList",
+        "src/server/avoid.ts: delete avoidList",
+        // withdrawConsent.
+        "src/server/consents.ts: update members (college, hideFromCollege)",
+        // startMembership, updateProfile and setPrivacyChoices.
+        "src/server/members.ts: insert members (employer, homeState, intent, languages)",
+        "src/server/members.ts: update members (intent, languages)",
+        "src/server/members.ts: update members (employer, hideFromCollege, hideFromEmployer, hideFromHomeState)",
+        // importFromElitmus.
+        "src/server/verification.ts: update elitmusDirectory (claimedBy)",
+        "src/server/verification.ts: update members (college)",
+      ].sort(),
+    );
+  });
+
+  it("setPrivacyChoices records the ticks, the employer and the college it replaced", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, { college: RV, employer: "Infosys", hideFromEmployer: true });
+
+    await setPrivacyChoices(db, rohit.id, { ...NOTHING_TICKED, hideFromHomeState: true, employer: "" }, NOW);
+
+    expect(await recordsOf(db, rohit.id)).toEqual([
+      {
+        type: "privacy_choices_set",
+        at: NOW,
+        before: { collegeKey: collegeKeyOf(RV), employerKey: employerKeyOf("Infosys"), ...NOTHING_TICKED, hideFromEmployer: true },
+      },
+    ]);
+  });
+
+  it("withdrawConsent records the college and the tick it removed", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, { college: RV, hideFromCollege: true });
+
+    await withdrawConsent(db, rohit.id, "import:college", NOW);
+
+    expect(await recordsOf(db, rohit.id)).toEqual([
+      {
+        type: "privacy_choices_set",
+        at: NOW,
+        before: { collegeKey: collegeKeyOf(RV), employerKey: null, ...NOTHING_TICKED, hideFromCollege: true },
+      },
+    ]);
+  });
+
+  it("updateProfile records the languages and intent it replaced", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, { languages: ["Tamil", "English"], intent: "marriage_soon" });
+    const edit = {
+      aboutWeekend: "Long walks.",
+      aboutSurprise: "I can fix a bicycle.",
+      aboutLookingFor: "Someone kind.",
+      roleTitle: "Engineer",
+      showCollege: false,
+    };
+
+    expect((await updateProfile(db, rohit.id, { ...edit, languages: ["English"], intent: "open" }, NOW)).ok).toBe(true);
+
+    expect(await recordsOf(db, rohit.id)).toEqual([
+      { type: "profile_updated", at: NOW, before: { languages: ["Tamil", "English"], intent: "marriage_soon" } },
+    ]);
+  });
+
+  it("startMembership writes the home state, employer, languages and intent when joining starts, and never again", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db, { homeState: "Kerala", employer: "Infosys" });
+    await recordConsent(db, rohit.id, "process:gender_and_seeking", true, NOW);
+    const before = await findMember(db, rohit.id);
+
+    const again = await startMembership(
+      db,
+      rohit.id,
+      {
+        gender: "man",
+        seeking: "women",
+        birthYear: 2000,
+        city: "bengaluru",
+        homeState: "Goa",
+        languages: ["Hindi"],
+        intent: "open",
+        employer: "TCS",
+      },
+      NOW,
+    );
+
+    expect(again).toMatchObject({ ok: false, error: "already_started" });
+    expect(await findMember(db, rohit.id)).toEqual(before);
+  });
+
+  it("importFromElitmus brings the college and the eLitmus address across only while joining", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const before = await findMember(db, rohit.id);
+
+    const imported = await importFromElitmus(
+      db,
+      rohit.id,
+      { candidateId: "1234567", email: rohit.email, code: "000000", items: ["import:college"] },
+      NOW,
+    );
+
+    expect(imported).toMatchObject({ ok: false, error: "no_membership" });
+    expect(await findMember(db, rohit.id)).toEqual(before);
+  });
+
+  it("addToAvoidList dates each address with the moment it was added", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], NOW);
+
+    const [row] = await db.select().from(avoidList);
+    expect(row.createdAt).toEqual(NOW);
+  });
+
+  it("clearAvoidList records the moment he cleared his list, and refuses hers while her question is open", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, rohit.id, ["ex@example.com"], addDays(NOW, -1));
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    await makeQuestion(db, ananya.id, { openedAt: POSTED });
+
+    expect(await clearAvoidList(db, rohit.id, NOW)).toEqual({ ok: true });
+    expect(await clearAvoidList(db, ananya.id, NOW)).toMatchObject({ ok: false, error: "question_open" });
+
+    expect(await recordsOf(db, rohit.id)).toEqual([{ type: "avoid_list_cleared", at: NOW, before: undefined }]);
+    expect(await recordsOf(db, ananya.id)).toEqual([]);
+  });
+
+  it("deleteMyAccount takes the avoid list, and every question of the account, with the account", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addDays(POSTED, -1));
+    await makeQuestion(db, ananya.id, { openedAt: POSTED });
+
+    expect((await deleteMyAccount(db, ananya.id, NOW)).ok).toBe(true);
+
+    expect(await db.select().from(avoidList)).toEqual([]);
+    expect(await db.select().from(questions)).toEqual([]);
   });
 });

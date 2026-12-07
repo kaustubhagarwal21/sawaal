@@ -1,12 +1,14 @@
 import "server-only";
 
-import { and, eq, gte, lt, or, sql, type SQL } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, lte, or, sql, type SQL } from "drizzle-orm";
 
-import type { IntroductionStatus, MemberStatus } from "@/config/options";
+import type { IntroductionStatus, MemberStatus, Verification } from "@/config/options";
 import { NO_RESPONSE_LOCKOUT_DAYS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
-import { introductions, members } from "@/db/schema";
+import { consents, events, introductions, members, reports } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
+
+import { requiredItemsFor } from "./consents";
 
 /**
  * The one clock in the product, and what happens when it runs out.
@@ -52,7 +54,7 @@ export function introductionStatusAt(now: Date): SQL<IntroductionStatus | null> 
 
 // ------------------------------------------------------------- the lockout
 
-/** What is needed of the asker to judge a lapse. */
+/** What is needed of the asker to judge an offer: whether he owes it an answer now, and what a lapse costs him. */
 export type AskerStanding = { status: MemberStatus; hiddenPendingReview: boolean; lastOutOfViewAt: Date | null };
 
 /** Whether she can be seen by anyone right now: not paused, suspended or hidden for review. */
@@ -60,20 +62,107 @@ function inViewNow(asker: AskerStanding): boolean {
   return asker.status === "active" && !asker.hiddenPendingReview;
 }
 
+/** One of her offers to him, with what is needed to judge what letting it lapse costs him. */
+export type OfferToJudge = {
+  askerId: string;
+  /** When she introduced herself, which is when his time began. */
+  createdAt: Date;
+  /** From her member row: the latest moment she went out of view, if she ever has. */
+  lastOutOfViewAt: Date | null;
+  /** How she was verified, which decides the consents her profile depends on. It never changes once she has joined. */
+  verification: Verification;
+};
+
+/** The event `pauseMembership` (members.ts) writes when she pauses. */
+const PAUSED = "paused";
+/** The event every report writes when it is filed (safety.ts). It says whether the report hid its subject at once. */
+const REPORT_FILED = "report_filed";
+
 /**
  * Does letting this offer lapse cost him a lockout?
  *
  * Only if he could have answered it for the whole of its time. While she is
  * paused, suspended or hidden for review he cannot see her, so he cannot say
- * yes or step back, and silence is not his fault. So the lapse costs him
- * nothing if she is out of view now, or has been out of view at any moment
- * since she introduced herself (she cannot introduce herself while out of
- * view, so a later date means it happened during his window, or after it,
- * which errs on his side).
+ * yes or step back, and silence is not his fault. She cannot introduce
+ * herself while out of view, so she was in view when his time began: he
+ * could not answer for part of it exactly when she went out of view at a
+ * moment inside it. That is the only test, so the lockout is judged on his
+ * time alone: her status now never counts, and a pause, a hide or a
+ * suspension after his time must neither lift a lockout nor bring one back,
+ * or he would learn about her account after their introduction had ended.
+ *
+ * Her member row keeps only the latest moment she went out of view. When
+ * there is none, or it came before his time began, she was in view
+ * throughout; when it falls inside his time, she was not. Only when it falls
+ * after his time can it have written over a moment inside it, and then the
+ * dated record of each time she went out of view is read instead
+ * (`wentOutOfViewBetween`). So the answer is exact, and once his time is
+ * over nothing can change it.
  */
-export function lapseLocksOut(asker: AskerStanding, offeredAt: Date): boolean {
-  if (!inViewNow(asker)) return false;
-  return asker.lastOutOfViewAt === null || asker.lastOutOfViewAt < offeredAt;
+export async function lapseLocksOut(db: Db, offer: OfferToJudge): Promise<boolean> {
+  const offeredAt = offer.createdAt;
+  const respondBy = respondByFor(offeredAt);
+  const latest = offer.lastOutOfViewAt;
+  if (latest === null || latest < offeredAt) return true;
+  if (latest <= respondBy) return false;
+  return !(await wentOutOfViewBetween(db, offer, offeredAt, respondBy));
+}
+
+/**
+ * Did she go out of view at a moment from `from` to `to`, both included? Each
+ * way of going out of view leaves a record dated with the moment it happened,
+ * which nothing changes afterwards:
+ *   - a pause writes a "paused" event (`pauseMembership`);
+ *   - withdrawing a consent her profile depends on writes the withdrawal to
+ *     the consent ledger, in the same step that pauses her (`withdrawConsent`).
+ *     If she was already out of view, she had gone out inside this time
+ *     anyway, because she was in view when it began;
+ *   - a report that hides her at once writes a "report_filed" event that says
+ *     so, beside the report that names her (`fileReport` in safety.ts).
+ * A suspension needs no record of its own: it ends every introduction of hers
+ * still inside its time there and then (`resolveReport`), so an offer whose
+ * time it fell in never lapses. Nor does a hide when an account taken over at
+ * joining again starts hidden (tombstones.ts): that comes before she can have
+ * introduced herself.
+ */
+async function wentOutOfViewBetween(db: Db, offer: OfferToJudge, from: Date, to: Date): Promise<boolean> {
+  const paused = await db
+    .select({ id: events.id })
+    .from(events)
+    .where(and(eq(events.type, PAUSED), eq(events.userId, offer.askerId), gte(events.at, from), lte(events.at, to)))
+    .limit(1);
+  if (paused.length > 0) return true;
+
+  const withdrew = await db
+    .select({ id: consents.id })
+    .from(consents)
+    .where(
+      and(
+        eq(consents.userId, offer.askerId),
+        eq(consents.granted, false),
+        inArray(consents.item, requiredItemsFor(offer.verification)),
+        gte(consents.at, from),
+        lte(consents.at, to),
+      ),
+    )
+    .limit(1);
+  if (withdrew.length > 0) return true;
+
+  const hidden = await db
+    .select({ id: events.id })
+    .from(events)
+    .innerJoin(reports, sql`${events.meta} ->> 'reportId' = ${reports.id}::text`)
+    .where(
+      and(
+        eq(events.type, REPORT_FILED),
+        sql`${events.meta} ->> 'hiddenNow' = 'true'`,
+        eq(reports.subjectId, offer.askerId),
+        gte(events.at, from),
+        lte(events.at, to),
+      ),
+    )
+    .limit(1);
+  return hidden.length > 0;
 }
 
 /**
@@ -88,10 +177,12 @@ export function lockoutEndsFor(offeredAt: Date): Date {
 async function offersWaitingOn(db: Db, answererId: string) {
   return db
     .select({
+      askerId: introductions.askerId,
       createdAt: introductions.createdAt,
       status: members.status,
       hiddenPendingReview: members.hiddenPendingReview,
       lastOutOfViewAt: members.lastOutOfViewAt,
+      verification: members.verification,
     })
     .from(introductions)
     .innerJoin(members, eq(members.userId, introductions.askerId))
@@ -103,15 +194,22 @@ async function offersWaitingOn(db: Db, answererId: string) {
  * `settleLapses` has not yet written it on his row, or null when none does.
  */
 export async function unsettledLockoutUntil(db: Db, answererId: string, now: Date): Promise<Date | null> {
-  return lockoutOwedBy(await offersWaitingOn(db, answererId), now);
+  return lockoutOwedBy(db, await offersWaitingOn(db, answererId), now);
 }
 
-function lockoutOwedBy(offers: (AskerStanding & { createdAt: Date })[], now: Date): Date | null {
+/**
+ * The same, for offers already read. An offer is judged only once its time
+ * is over and only if its lockout would still be running and would outlast
+ * any found so far, so the dated records are read only when they could
+ * change the answer.
+ */
+async function lockoutOwedBy(db: Db, offers: OfferToJudge[], now: Date): Promise<Date | null> {
   let until: Date | null = null;
   for (const offer of offers) {
-    if (now <= respondByFor(offer.createdAt) || !lapseLocksOut(offer, offer.createdAt)) continue;
+    if (now <= respondByFor(offer.createdAt)) continue;
     const ends = lockoutEndsFor(offer.createdAt);
-    if (ends > now && (until === null || ends > until)) until = ends;
+    if (ends <= now || (until !== null && ends <= until)) continue;
+    if (await lapseLocksOut(db, offer)) until = ends;
   }
   return until;
 }
@@ -133,6 +231,6 @@ export async function standingFromOffers(
   now: Date,
 ): Promise<"locked_out" | "owes_response" | null> {
   const offers = await offersWaitingOn(db, answererId);
-  if (lockoutOwedBy(offers, now) !== null) return "locked_out";
+  if ((await lockoutOwedBy(db, offers, now)) !== null) return "locked_out";
   return offers.some((offer) => now <= respondByFor(offer.createdAt) && inViewNow(offer)) ? "owes_response" : null;
 }

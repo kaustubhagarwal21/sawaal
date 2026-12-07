@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 
 import { ANSWER_TAGS, type AnswerTag } from "@/config/options";
 import { TAG_LOOKBACK_DAYS, TAG_SUPPRESSION_MIN } from "@/config/rules";
@@ -111,28 +111,53 @@ async function myPeriod(db: Db, answererId: string, days: number, now: Date): Pr
   };
 }
 
-/** One of his answers that a reader tagged, with who read it, which is used only to count readers. */
-export type TaggedAnswer = { answerId: string; askerId: string; createdAt: Date; tags: readonly AnswerTag[] };
+/**
+ * One of his answers that a reader tagged and has decided on, with who read
+ * it (used only to count readers) and when she first decided on it.
+ */
+export type TaggedAnswer = { answerId: string; askerId: string; decidedAt: Date; tags: readonly AnswerTag[] };
 
 /**
- * His tagged answers, oldest first, cut into blocks that each hold the tags
- * of at least `TAG_SUPPRESSION_MIN` different readers. The last block, still
- * filling, is left out.
+ * When a reader first decided on an answer: a keep, a pass or introducing
+ * herself. Both dates are written at that moment. `readAt` is never written
+ * again, while `decidedAt` is moved on when she introduces herself to an
+ * answer she had kept, so the earlier of the two is the first decision.
+ */
+function firstDecisionAt(answer: { readAt: Date | null; decidedAt: Date | null }): Date | null {
+  const { readAt, decidedAt } = answer;
+  if (readAt === null || decidedAt === null) return readAt ?? decidedAt;
+  return readAt < decidedAt ? readAt : decidedAt;
+}
+
+/**
+ * His tagged answers in the order their readers first decided on them, cut
+ * into blocks that each hold the tags of at least `TAG_SUPPRESSION_MIN`
+ * different readers. The last block, still filling, is left out. Answers
+ * decided at the same moment are taken in the order of their ids.
  *
- * Only whole blocks are ever shown. A new tagged answer joins the unfinished
- * block, so it shows only together with answers read by enough other people,
- * even when its reader was already among those shown; and the totals move a
- * whole block at a time. Looking before and after a "read" notice therefore
- * never shows what that one reader said.
+ * Only whole blocks are ever shown, and a block once shown never changes:
+ *   - only decided answers count, and her tags are fixed once she decides
+ *     (answers.ts refuses a later change), so nothing in a block can move;
+ *   - a first decision is dated with the moment it is made, which is later
+ *     than every decision already stored, so a newly decided answer always
+ *     joins the unfinished block, however long ago he wrote it. Ordering by
+ *     when he wrote it would let one reader's late decision on an older
+ *     answer cut the blocks afresh and show her tags beside a "read" notice.
+ * A tag on an answer she has not decided on yet is held until she does, and
+ * then shows only together with the tags of enough other readers, even when
+ * she was already among those shown. Looking before and after a "read"
+ * notice therefore never shows what that one reader said.
  */
 export function wholeTagBlocks(tagged: readonly TaggedAnswer[]): TaggedAnswer[][] {
-  const oldestFirst = [...tagged].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.answerId.localeCompare(b.answerId),
+  const inDecisionOrder = [...tagged].sort(
+    (a, b) =>
+      a.decidedAt.getTime() - b.decidedAt.getTime() ||
+      (a.answerId < b.answerId ? -1 : a.answerId > b.answerId ? 1 : 0),
   );
   const blocks: TaggedAnswer[][] = [];
   let filling: TaggedAnswer[] = [];
   let readers = new Set<string>();
-  for (const answer of oldestFirst) {
+  for (const answer of inDecisionOrder) {
     filling.push(answer);
     readers.add(answer.askerId);
     if (readers.size >= TAG_SUPPRESSION_MIN) {
@@ -146,21 +171,35 @@ export function wholeTagBlocks(tagged: readonly TaggedAnswer[]): TaggedAnswer[][
 
 /**
  * How readers described his answers, in total, from the whole blocks whose
- * answers all fall in the last `TAG_LOOKBACK_DAYS` (an old block drops out
- * whole, for the same reason). Null until there is such a block: with fewer
- * readers, a man read by one or two people could work out who said what.
+ * answers were all decided in the last `TAG_LOOKBACK_DAYS` (an old block
+ * drops out whole, for the same reason). Null until there is such a block:
+ * with fewer readers, a man read by one or two people could work out who
+ * said what.
  */
 async function tagCounts(db: Db, answererId: string, now: Date): Promise<TagCount[] | null> {
   const since = addDays(now, -TAG_LOOKBACK_DAYS);
 
-  const written = await db
-    .select({ answerId: answers.id, askerId: questions.askerId, createdAt: answers.createdAt, tags: answers.tags })
+  const decided = await db
+    .select({
+      answerId: answers.id,
+      askerId: questions.askerId,
+      readAt: answers.readAt,
+      decidedAt: answers.decidedAt,
+      tags: answers.tags,
+    })
     .from(answers)
     .innerJoin(questions, eq(answers.questionId, questions.id))
-    .where(and(eq(answers.answererId, answererId), lte(answers.createdAt, now)));
+    .where(and(eq(answers.answererId, answererId), isNotNull(answers.decision)));
 
-  const blocks = wholeTagBlocks(written.filter((answer) => answer.tags.length > 0));
-  const shown = blocks.filter((block) => block.every((answer) => answer.createdAt > since)).flat();
+  const tagged: TaggedAnswer[] = [];
+  for (const answer of decided) {
+    const decidedAt = firstDecisionAt(answer);
+    if (decidedAt === null || decidedAt > now || answer.tags.length === 0) continue;
+    tagged.push({ answerId: answer.answerId, askerId: answer.askerId, decidedAt, tags: answer.tags });
+  }
+
+  const blocks = wholeTagBlocks(tagged);
+  const shown = blocks.filter((block) => block.every((answer) => answer.decidedAt > since)).flat();
   if (shown.length === 0) return null;
 
   const counts: TagCount[] = ANSWER_TAGS.map((tag) => ({

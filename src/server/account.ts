@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, asc, count, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 
 import type { Db } from "@/db";
 import {
@@ -22,7 +22,7 @@ import { liveIntroductionAt } from "./lapses";
 import { recordEvent } from "./notices";
 import { REFUND_REASONS, refundIntroductionFee } from "./refunds";
 import { fail, type Result } from "./result";
-import { subjectRefFor, tellIntroductionEnded } from "./safety";
+import { introductionNamesHer, subjectRefFor, tellIntroductionEnded } from "./safety";
 import { writeTombstone } from "./tombstones";
 
 /**
@@ -189,9 +189,15 @@ export async function exportMyData(db: Db, userId: string, now: Date) {
   const conversations = mine.map((row) => {
     const iAsked = row.askerId === userId;
     const endedByMe = row.endedBy === userId;
+    // The other person's first name only where the member's own list of
+    // introductions shows it: always to her, who chose to introduce herself;
+    // to him, while the introduction is going or once he replied to it
+    // (`introductionNamesHer`). One she withdrew, or that lapsed, before he
+    // replied leaves her nameless on his screens, and so it does here.
+    const named = iAsked || introductionNamesHer(row, now);
     return {
       myRole: iAsked ? ("asker" as const) : ("answerer" as const),
-      withFirstName: nameOf.get(iAsked ? row.answererId : row.askerId) ?? null,
+      withFirstName: named ? (nameOf.get(iAsked ? row.answererId : row.askerId) ?? null) : null,
       questionText: row.questionText,
       // The opening line is the asker's own words, and the fee is the answerer's own business.
       openingLine: iAsked ? row.openingLine : null,
@@ -268,15 +274,28 @@ export async function exportMyData(db: Db, userId: string, now: Date) {
 export type MyData = NonNullable<Awaited<ReturnType<typeof exportMyData>>>;
 
 /**
- * What survives a deletion, in the words the account page and the export use.
- * The privacy page says the same at more length.
+ * What survives a deletion, returned in every export. The account page's own
+ * list (`STAYS` in account-view.ts) and the privacy page say the same; the
+ * event-log line is the account page's, word for word.
  */
 export const KEPT_AFTER_DELETION = [
   "Reports about you, with a hashed reference in place of your account, so that leaving is not a way out of a review.",
   "Reports you made, without your name, so that the person you reported is still reviewed.",
   "Payment records, with the link to you cleared, because accounts must add up.",
+  "Lines in the event log, with the link to you cleared. Each notes something that happened and when, such as an answer being written, never the words of a question, answer or message. It is the record of how the service has been used, and that record should not change because someone left.",
   "If you verified with an eLitmus record: under that record's candidate id, whether your membership was suspended, the blocks between you and others, whether your free first introduction and this year's waiver were used, and any lockout still running. If you join again with the same record, these carry over; after a suspension, joining again is refused.",
 ] as const;
+
+/**
+ * Why a fee goes back when the person he reported in that introduction
+ * deletes her account before the report is reviewed (see `deleteMyAccount`).
+ * The terms list this case among the refunds ("Refunds" in
+ * src/content/docs/terms.ts). Like every refund reason (refunds.ts), it says
+ * why the money came back and not how anything ended. Read beside the terms
+ * it tells him that she deleted her account, which he can already see: the
+ * introduction leaves his list with her account.
+ */
+export const REFUND_FOR_A_REPORT_WAITING = "Your report about this introduction was still waiting for review.";
 
 /**
  * Deletes a member's account and everything attached to it, for good. Always
@@ -290,6 +309,10 @@ export const KEPT_AFTER_DELETION = [
  * account are written down (`KEPT_AFTER_DELETION`):
  *   - every fee paid to talk to her in a conversation that is still open
  *     goes back: the conversation disappears for him too;
+ *   - so does the fee of an introduction she began, whatever its state, if
+ *     the man who paid it reported her in it and the report is still waiting
+ *     for review. Upholding the report would have returned it, but once the
+ *     introduction is gone the review can no longer find the fee;
  *   - the people she was introduced to keep their own history of fees: if
  *     one of them used his free first introduction or his waiver on her, his
  *     member row now says so, as the introduction that showed it is going;
@@ -318,6 +341,15 @@ export async function deleteMyAccount(
   }
 
   const outcome = await db.transaction(async (tx) => {
+    // Reports about her are held first, before any introduction, the order
+    // the founder's review takes them in, so the two never wait on each other
+    // and a review deciding one of them at this moment is seen here.
+    const waiting = await tx
+      .select({ introductionId: reports.introductionId, reporterId: reports.reporterId })
+      .from(reports)
+      .where(and(eq(reports.subjectId, userId), ne(reports.status, "resolved")))
+      .for("update");
+
     const live = await tx
       .select({
         id: introductions.id,
@@ -333,6 +365,11 @@ export async function deleteMyAccount(
       if (introduction.askerId === userId && introduction.status === "open" && introduction.feeBasis === "paid") {
         await refundIntroductionFee(tx, introduction.id, REFUND_REASONS.endedEarly, now);
       }
+    }
+    // Only an order still paid is ever touched, so a fee returned above (or
+    // by anything earlier) is never returned a second time.
+    for (const introductionId of await feesPaidByHerReporters(tx, userId, waiting)) {
+      await refundIntroductionFee(tx, introductionId, REFUND_FOR_A_REPORT_WAITING, now);
     }
 
     await carryFeeHistoryOfOthers(tx, userId);
@@ -357,11 +394,71 @@ export async function deleteMyAccount(
 }
 
 /**
+ * The introductions whose fee goes back because a report about the member
+ * being deleted is still waiting: reports made in an introduction she began
+ * (she introduced herself, so the person who paid is not the one she wronged,
+ * which is when an upheld report returns the fee: see `resolveReport`), by
+ * the man on the other side of it, who paid. Whether anything is still paid
+ * is for `refundIntroductionFee` to find.
+ */
+async function feesPaidByHerReporters(
+  tx: Db,
+  userId: string,
+  waiting: readonly { introductionId: string | null; reporterId: string | null }[],
+): Promise<string[]> {
+  const named = waiting.flatMap(({ introductionId, reporterId }) =>
+    introductionId !== null && reporterId !== null ? [{ introductionId, reporterId }] : [],
+  );
+  if (named.length === 0) return [];
+  const begun = await tx
+    .select({ id: introductions.id, answererId: introductions.answererId })
+    .from(introductions)
+    .where(
+      and(
+        inArray(introductions.id, [...new Set(named.map((report) => report.introductionId))]),
+        eq(introductions.askerId, userId),
+      ),
+    );
+  return begun
+    .filter((introduction) =>
+      named.some((report) => report.introductionId === introduction.id && report.reporterId === introduction.answererId),
+    )
+    .map((introduction) => introduction.id);
+}
+
+/** A moment as a query parameter, or null, typed for a timestamp column. */
+function momentParam(date: Date | null) {
+  return sql`${date === null ? null : date.toISOString()}::timestamptz`;
+}
+
+/** The earlier of two moments, or whichever one is known. */
+function earlierOf(a: Date | null, b: Date | null): Date | null {
+  if (a === null || b === null) return a ?? b;
+  return a < b ? a : b;
+}
+
+/** The later of two moments, or whichever one is known. */
+function laterOf(a: Date | null, b: Date | null): Date | null {
+  if (a === null || b === null) return a ?? b;
+  return a > b ? a : b;
+}
+
+/**
  * Whether a man has used his free first introduction, and when he last used
  * his yearly waiver, is read from his introductions. Those made to him by the
  * member being deleted are about to disappear with her account, so what they
  * show is written on his own row first. Otherwise her leaving would give him
  * a second free introduction or a second waiver in a year.
+ *
+ * He may have said yes to her more than once, on different questions, so all
+ * of his yeses to her are put together before anything is written: his first
+ * yes dates the free one, and his latest waiver dates the yearly one. Each is
+ * then merged with what his row already holds, in the update itself: the
+ * first-yes date can only move earlier and the waiver date only later, and
+ * neither is ever cleared. (Postgres's `least` and `greatest` skip a null, so
+ * a date on one side alone is kept as it is.) Writing row by row from values
+ * read beforehand would let a later row put back what an earlier one had just
+ * written.
  */
 async function carryFeeHistoryOfOthers(tx: Db, userId: string): Promise<void> {
   const yeses = await tx
@@ -369,11 +466,8 @@ async function carryFeeHistoryOfOthers(tx: Db, userId: string): Promise<void> {
       answererId: introductions.answererId,
       feeBasis: introductions.feeBasis,
       respondedAt: introductions.respondedAt,
-      firstFreeUsedAt: members.firstFreeUsedAt,
-      waiverUsedAt: members.waiverUsedAt,
     })
     .from(introductions)
-    .innerJoin(members, eq(members.userId, introductions.answererId))
     .where(
       and(
         eq(introductions.askerId, userId),
@@ -381,14 +475,27 @@ async function carryFeeHistoryOfOthers(tx: Db, userId: string): Promise<void> {
         isNotNull(introductions.respondedAt),
       ),
     );
+
+  const byAnswerer = new Map<string, { firstYes: Date | null; lastWaiver: Date | null }>();
   for (const yes of yeses) {
     if (yes.respondedAt === null || yes.answererId === userId) continue;
-    const firstFreeUsedAt =
-      yes.firstFreeUsedAt === null || yes.respondedAt < yes.firstFreeUsedAt ? yes.respondedAt : yes.firstFreeUsedAt;
-    const waiverUsedAt =
-      yes.feeBasis === "waiver" && (yes.waiverUsedAt === null || yes.respondedAt > yes.waiverUsedAt)
-        ? yes.respondedAt
-        : yes.waiverUsedAt;
-    await tx.update(members).set({ firstFreeUsedAt, waiverUsedAt }).where(eq(members.userId, yes.answererId));
+    const seen = byAnswerer.get(yes.answererId) ?? { firstYes: null, lastWaiver: null };
+    byAnswerer.set(yes.answererId, {
+      firstYes: earlierOf(seen.firstYes, yes.respondedAt),
+      lastWaiver: yes.feeBasis === "waiver" ? laterOf(seen.lastWaiver, yes.respondedAt) : seen.lastWaiver,
+    });
+  }
+
+  // One write per man, in a fixed order, so that two deletions running at
+  // once lock the rows they share in the same order and never wait on each other.
+  const inOrder = [...byAnswerer].sort(([a], [b]) => (a < b ? -1 : 1));
+  for (const [answererId, { firstYes, lastWaiver }] of inOrder) {
+    await tx
+      .update(members)
+      .set({
+        firstFreeUsedAt: sql`least(${members.firstFreeUsedAt}, ${momentParam(firstYes)})`,
+        waiverUsedAt: sql`greatest(${members.waiverUsedAt}, ${momentParam(lastWaiver)})`,
+      })
+      .where(eq(members.userId, answererId));
   }
 }

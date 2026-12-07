@@ -3,14 +3,17 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { AUTO_HIDE_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
-import { GRIEVANCE_DAYS, INTRODUCTION_FEE_INR, TAKEDOWN_HOURS } from "@/config/rules";
+import { REPORT_FORM_NOTE, reportFiledSentence } from "@/components/safety/sentences";
+import { AUTO_HIDE_CATEGORIES, INTRODUCTION_STATUSES, REPORT_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
+import { GRIEVANCE_DAYS, INTRODUCTION_FEE_INR, RESPONSE_WINDOW_HOURS, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
 import { blocks, events, introductions, members, messages, orders, outbox, reports, tombstones, users } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { inBothWorlds, nameRow, normalise, twoWorlds, whatImranSees, type World } from "../../test/two-worlds";
+import { standingFromOffers, unsettledLockoutUntil } from "./lapses";
 import { REFUND_REASONS } from "./refunds";
 import {
   REPORT_DETAILS_MAX_CHARS,
@@ -357,6 +360,28 @@ describe("filing a report", () => {
     expect(await db.select().from(reports)).toHaveLength(2);
   });
 
+  it("counts towards that once only a report that hid her: an ordinary complaint first leaves a serious one free to hide", async () => {
+    const { db, ananya, rohit } = await introduced();
+    expect(await reportMember(db, rohit.id, { subjectId: ananya.id, ...harassment }, NOW)).toMatchObject({ hiddenNow: false });
+
+    const serious = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, addHours(NOW, 1));
+
+    expect(serious).toMatchObject({ ok: true, hiddenNow: true });
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(true);
+  });
+
+  it("does not count a serious report that hid nothing because its reporter was paused at the time", async () => {
+    const { db, ananya, rohit } = await introduced();
+    await db.update(members).set({ status: "paused" }).where(eq(members.userId, rohit.id));
+    const whilePaused = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+    expect(whilePaused).toMatchObject({ ok: true, hiddenNow: false });
+    await db.update(members).set({ status: "active" }).where(eq(members.userId, rohit.id));
+
+    const back = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "fake_or_impersonation", details: "" }, addHours(NOW, 1));
+
+    expect(back).toMatchObject({ ok: true, hiddenNow: true });
+  });
+
   it.each([
     ["paused", { status: "paused" as const }],
     ["suspended", { status: "suspended" as const }],
@@ -375,6 +400,29 @@ describe("filing a report", () => {
     const { db, ananya, rohit } = await introduced();
     await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
     expect((await memberRow(db, ananya.id)).lastOutOfViewAt).toEqual(NOW);
+  });
+
+  it("dates a hide only when it takes her out of view: another member's report that hides her again keeps the first date", async () => {
+    const { db, ananya, rohit, question } = await introduced();
+    const imran = await makeAnswerer(db, { name: "Imran" });
+    await makeAnswer(db, question.id, imran.id);
+    await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+
+    const again = await reportMember(db, imran.id, { subjectId: ananya.id, category: "fake_or_impersonation", details: "" }, addHours(NOW, 3));
+
+    expect(again).toMatchObject({ ok: true, hiddenNow: true });
+    expect((await memberRow(db, ananya.id)).lastOutOfViewAt).toEqual(NOW);
+  });
+
+  it("keeps the date she paused when a report hides her while she is paused", async () => {
+    const { db, ananya, rohit } = await introduced();
+    const paused = addHours(NOW, -5);
+    await db.update(members).set({ status: "paused", lastOutOfViewAt: paused }).where(eq(members.userId, ananya.id));
+
+    const result = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, NOW);
+
+    expect(result).toMatchObject({ ok: true, hiddenNow: true });
+    expect(await memberRow(db, ananya.id)).toMatchObject({ hiddenPendingReview: true, lastOutOfViewAt: paused });
   });
 
   it("refuses an id that is not shaped like one, in the words used for a stranger", async () => {
@@ -413,22 +461,24 @@ describe("blocking and reporting through an answer", () => {
 
   const rude = { category: "harassment", details: "  The follow-up was rude.  " };
 
-  it("blocks the person who asked, worked out on the server from the writer's own answer", async () => {
+  it("takes the writer's own answer back, and blocks nobody, while he has not been told who asked", async () => {
     const { db, ananya, rohit, answer } = await answered();
     expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("full");
 
-    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({ ok: true, introductionsEnded: 0 });
+    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({
+      ok: true,
+      outcome: "taken_back",
+      introductionsEnded: 0,
+    });
 
-    const rows = await db.select().from(blocks);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ blockerId: rohit.id, blockedId: ananya.id });
+    expect(await db.select().from(blocks)).toHaveLength(0);
     expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("none");
   });
 
-  it("ends an introduction still going between them, as a block by id would", async () => {
+  it("blocks her, and ends an introduction still going between them, once she has introduced herself through that answer", async () => {
     const { db, ananya, rohit, answer, introduction } = await introduced("offered");
 
-    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({ ok: true, introductionsEnded: 1 });
+    expect(await blockByAnswer(db, rohit.id, answer.id, NOW)).toEqual({ ok: true, outcome: "blocked", introductionsEnded: 1 });
     expect(await introductionRow(db, introduction.id)).toMatchObject({ status: "closed", endedBy: rohit.id, endReason: "blocked" });
     const told = await noticesFor(db, ananya.id);
     expect(told).toHaveLength(1);
@@ -559,6 +609,267 @@ describe("blocking and reporting through an answer", () => {
     expect(await db.select().from(blocks)).toHaveLength(0);
     expect(await db.select().from(reports)).toHaveLength(0);
     expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+  });
+
+  /** When she introduced herself through his answer, a day before he reports; when he replied; when it ended. */
+  const OFFERED = addDays(NOW, -1);
+  const REPLIED = addHours(OFFERED, 2);
+  const ENDED = addHours(OFFERED, 5);
+
+  type IntroductionRow = Partial<typeof introductions.$inferInsert>;
+  type RowFor = (ids: { ananya: string; rohit: string }) => IntroductionRow;
+
+  /** Ananya asked, Rohit answered, and she introduced herself through that answer; the introduction then stands as the server would have written it. */
+  async function introducedThrough(rowFor: RowFor) {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    const question = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -6) });
+    const row = rowFor({ ananya: ananya.id, rohit: rohit.id });
+    const offered = row.createdAt ?? OFFERED;
+    const answer = await makeAnswer(db, question.id, rohit.id, {
+      createdAt: addDays(NOW, -6),
+      readAt: offered,
+      decision: "introduce",
+      decidedAt: offered,
+    });
+    const introduction = await makeIntroduction(db, answer, ananya.id, { ...row, createdAt: offered });
+    return { db, ananya, rohit, answer, introduction };
+  }
+
+  const NAMED_TO_HIM: [string, RowFor][] = [
+    ["while it still waits for his reply", () => ({ status: "offered" })],
+    ["while they talk after his yes", () => ({ status: "open", respondedAt: REPLIED, feeBasis: "paid" })],
+    ["after he stepped back", ({ rohit }) => ({ status: "declined", respondedAt: REPLIED, endedAt: REPLIED, endedBy: rohit })],
+    [
+      "after she withdrew it following his yes",
+      ({ ananya }) => ({ status: "withdrawn", respondedAt: REPLIED, feeBasis: "paid", endedAt: ENDED, endedBy: ananya }),
+    ],
+    [
+      "after it was closed following his yes",
+      ({ rohit }) => ({ status: "closed", respondedAt: REPLIED, feeBasis: "paid", endedAt: ENDED, endedBy: rohit }),
+    ],
+  ];
+
+  it.each(NAMED_TO_HIM)(
+    "hides her at once for a serious category through the answer she introduced herself through, %s: his screens name her",
+    async (_, rowFor) => {
+      const { db, ananya, rohit, answer, introduction } = await introducedThrough(rowFor);
+
+      // His own screens show him who she is, so hiding her tells him nothing new.
+      const serious = await reportByAnswer(db, rohit.id, answer.id, { category: "fake_or_impersonation", details: "" }, NOW);
+      expect(serious).toMatchObject({ ok: true, hiddenNow: true });
+      expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(true);
+      const [stored] = await db.select().from(reports);
+      expect(stored.introductionId).toBe(introduction.id);
+    },
+  );
+
+  const NAMELESS_TO_HIM: [string, RowFor][] = [
+    ["she withdrew before he replied", ({ ananya }) => ({ status: "withdrawn", endedAt: ENDED, endedBy: ananya })],
+    [
+      "lapsed without his reply",
+      () => ({ status: "lapsed", createdAt: addDays(NOW, -4), endedAt: addHours(addDays(NOW, -4), RESPONSE_WINDOW_HOURS) }),
+    ],
+    [
+      "ran past his time to reply, before the lapse was written down",
+      () => ({ status: "offered", createdAt: addHours(NOW, -RESPONSE_WINDOW_HOURS - 1) }),
+    ],
+    ["was closed by a block before he replied", ({ rohit }) => ({ status: "closed", endedAt: ENDED, endedBy: rohit, endReason: "blocked" })],
+  ];
+
+  it.each(NAMELESS_TO_HIM)(
+    "files a serious report for review and hides nobody through an answer whose introduction %s: his screens keep her nameless",
+    async (_, rowFor) => {
+      const { db, ananya, rohit, answer, introduction } = await introducedThrough(rowFor);
+
+      const serious = await reportByAnswer(db, rohit.id, answer.id, { category: "intimate_image", details: "" }, NOW);
+
+      expect(serious).toMatchObject({ ok: true, hiddenNow: false });
+      expect(await memberRow(db, ananya.id)).toMatchObject({ hiddenPendingReview: false, lastOutOfViewAt: null });
+      // Still about that introduction, for the person who reviews it and for any fee an upheld report returns.
+      const [stored] = await db.select().from(reports);
+      expect(stored).toMatchObject({ subjectId: ananya.id, introductionId: introduction.id, status: "open" });
+    },
+  );
+});
+
+/**
+ * Imran knows Meera by name: she introduced herself through his answer to her
+ * first question. He also answered a second question whose asker he has not
+ * been told. These tests build the world twice, once where that question is
+ * Meera's and once where it is a stranger's, and check that nothing a report
+ * gives back, says or stores, and nothing he can observe afterwards, differs.
+ */
+describe("a report through an answer tells its writer nothing about who asked", () => {
+  const LATER = addHours(NOW, 1);
+
+  /** All the members' hide marks, in an order that is the same in both worlds. */
+  async function hideMarks(world: World) {
+    return world.db
+      .select({ userId: members.userId, hidden: members.hiddenPendingReview, outOfViewSince: members.lastOutOfViewAt })
+      .from(members)
+      .orderBy(members.memberCode);
+  }
+
+  /**
+   * What a report gave back and said, and what was stored about hiding anyone,
+   * ready to compare across worlds. The reports themselves are included apart
+   * from whom they are about: the introduction each one carries decides
+   * whether an upheld report returns a fee, which he would see.
+   */
+  async function filed(world: World, result: Awaited<ReturnType<typeof reportByAnswer>>) {
+    const marks = await hideMarks(world);
+    const logged = await world.db
+      .select({ userId: events.userId, meta: events.meta })
+      .from(events)
+      .where(eq(events.type, "report_filed"))
+      .orderBy(events.id);
+    const stored = await world.db
+      .select({ id: reports.id, introductionId: reports.introductionId, category: reports.category, status: reports.status })
+      .from(reports)
+      .orderBy(reports.createdAt);
+    const sentence = result.ok ? reportFiledSentence(result.hiddenNow) : result.message;
+    return {
+      hiddenNow: result.ok && result.hiddenNow,
+      anyoneHidden: marks.some((mark) => mark.hidden || mark.outOfViewSince !== null),
+      sentence,
+      everything: normalise(world, { result, sentence, marks, logged, stored }),
+    };
+  }
+
+  /** He reports through his answer to the second question, whose asker he does not know. */
+  function reportThroughQ2(world: World, category: string, at = LATER) {
+    return reportByAnswer(world.db, world.imran.id, world.answer2.id, { category, details: "" }, at);
+  }
+
+  // What he sees is compared whole in every test below: his Seen-by list (a
+  // line that does not name its viewer stays whatever becomes of her, so
+  // hiding Meera cannot end the line for the second question only where it
+  // was hers), his data export (it names the other person of an introduction
+  // only where his list of introductions does), and the menu on Meera's
+  // profile page (it names only an introduction that still names her).
+
+  it("starts from two worlds that look the same to him", async () => {
+    const [hers, strangers] = await twoWorlds();
+    expect(await whatImranSees(hers, NOW)).toEqual(await whatImranSees(strangers, NOW));
+  });
+
+  it.each(["withdrawn", "lapsed"] as const)(
+    "hides nobody and says the plain sentence when the asker of the second question introduced herself through his answer to it and it %s before he replied",
+    async (ended) => {
+      // Reported from that introduction's own page, whose menu names his answer to the second question.
+      const [hers, strangers] = await inBothWorlds({ introduction2: ended }, async (world) => ({
+        report: await filed(world, await reportThroughQ2(world, "intimate_image")),
+        sees: await whatImranSees(world, LATER),
+      }));
+
+      expect(hers).toEqual(strangers);
+      expect(hers.report).toMatchObject({ hiddenNow: false, anyoneHidden: false, sentence: reportFiledSentence(false) });
+    },
+  );
+
+  it.each(INTRODUCTION_STATUSES)(
+    "hides nobody and says the plain sentence for the most serious kind, when he and she have an introduction through another answer that is %s",
+    async (status) => {
+      const [hers, strangers] = await inBothWorlds({ introduction: status }, async (world) => ({
+        report: await filed(world, await reportThroughQ2(world, "intimate_image")),
+        sees: await whatImranSees(world, LATER),
+      }));
+
+      expect(hers).toEqual(strangers);
+      expect(hers.report).toMatchObject({ hiddenNow: false, anyoneHidden: false, sentence: reportFiledSentence(false) });
+    },
+  );
+
+  it.each(REPORT_CATEGORIES)("files a report of %s for review, hiding nobody, in both worlds alike", async (category) => {
+    const [hers, strangers] = await inBothWorlds({}, async (world) => filed(world, await reportThroughQ2(world, category)));
+
+    expect(hers).toEqual(strangers);
+    expect(hers).toMatchObject({ hiddenNow: false, anyoneHidden: false, sentence: reportFiledSentence(false) });
+  });
+
+  it.each(["harassment", "intimate_image"])(
+    "never uses up the one hide on his word: after a report of %s through that answer, a serious report from their conversation hides her in both worlds",
+    async (first) => {
+      const [hers, strangers] = await inBothWorlds({}, async (world) => {
+        await reportThroughQ2(world, first);
+        // The menu on their conversation names his answer to her first question.
+        const later = await reportByAnswer(
+          world.db,
+          world.imran.id,
+          world.answer1.id,
+          { category: "fake_or_impersonation", details: "" },
+          addHours(LATER, 1),
+        );
+        return { report: await filed(world, later), sees: await whatImranSees(world, addHours(LATER, 1)) };
+      });
+
+      expect(hers).toEqual(strangers);
+      expect(hers.report).toMatchObject({ hiddenNow: true, sentence: reportFiledSentence(true) });
+    },
+  );
+
+  it("never uses up the one hide on his word for a report about her by name either", async () => {
+    const [hers, strangers] = await inBothWorlds({}, async (world) => {
+      await reportThroughQ2(world, "intimate_image");
+      const later = await reportMember(
+        world.db,
+        world.imran.id,
+        { subjectId: world.meera.id, introductionId: world.introduction.id, category: "intimate_image", details: "" },
+        addHours(LATER, 1),
+      );
+      return { report: await filed(world, later), sees: await whatImranSees(world, addHours(LATER, 1)) };
+    });
+
+    expect(hers).toEqual(strangers);
+    expect(hers.report).toMatchObject({ hiddenNow: true, sentence: reportFiledSentence(true) });
+  });
+
+  /** Kabir also answered Meera's first question, so he may report her. Present in both worlds. */
+  async function addKabir(world: World) {
+    const kabir = await makeAnswerer(world.db, { name: "Kabir", email: "kabir@example.com", memberCode: "T-KABIR" });
+    const answer = await makeAnswer(world.db, world.q1.id, kabir.id, { createdAt: addHours(world.q1.openedAt, 5) });
+    nameRow(world, kabir.id, "kabir");
+    nameRow(world, answer.id, "kabirs-answer");
+    return kabir;
+  }
+
+  it("never hides her later: deciding someone else's report about her leaves her shown in both worlds", async () => {
+    const [hers, strangers] = await inBothWorlds({}, async (world) => {
+      const kabir = await addKabir(world);
+      const founder = await makeFounder(world.db);
+      await reportThroughQ2(world, "intimate_image");
+      const kabirs = await reportMember(world.db, kabir.id, { subjectId: world.meera.id, category: "harassment", details: "" }, addHours(LATER, 1));
+      if (!kabirs.ok) throw new Error("Kabir's report should have been accepted");
+
+      await resolveReport(world.db, founder.id, kabirs.reportId, "dismissed", addHours(LATER, 2));
+      return { marks: normalise(world, await hideMarks(world)), sees: await whatImranSees(world, addHours(LATER, 2)) };
+    });
+
+    expect(hers).toEqual(strangers);
+    expect(JSON.stringify(hers.marks)).not.toContain('"hidden":true');
+  });
+
+  it("never keeps her hidden: when the report that hid her is decided, she is shown again in both worlds", async () => {
+    const [hers, strangers] = await inBothWorlds({}, async (world) => {
+      const kabir = await addKabir(world);
+      const founder = await makeFounder(world.db);
+      await reportThroughQ2(world, "intimate_image");
+      const kabirs = await reportMember(
+        world.db,
+        kabir.id,
+        { subjectId: world.meera.id, category: "fake_or_impersonation", details: "" },
+        addHours(LATER, 1),
+      );
+      if (!kabirs.ok || !kabirs.hiddenNow) throw new Error("Kabir's report should have hidden her");
+
+      await resolveReport(world.db, founder.id, kabirs.reportId, "dismissed", addHours(LATER, 2));
+      return { marks: normalise(world, await hideMarks(world)), sees: await whatImranSees(world, addHours(LATER, 2)) };
+    });
+
+    expect(hers).toEqual(strangers);
+    expect(JSON.stringify(hers.marks)).not.toContain('"hidden":true');
   });
 });
 
@@ -782,6 +1093,23 @@ describe("deciding on a report", () => {
     expect(await noticesFor(db, kabir.id)).toHaveLength(0);
   });
 
+  it("suspended: dates the moment she went out of view when she was still in view", async () => {
+    const { db, founder, ananya, reportId } = await reported("harassment");
+    expect((await memberRow(db, ananya.id)).lastOutOfViewAt).toBeNull();
+
+    await resolveReport(db, founder.id, reportId, "suspended", LATER);
+
+    expect(await memberRow(db, ananya.id)).toMatchObject({ status: "suspended", lastOutOfViewAt: LATER });
+  });
+
+  it("suspended: keeps the date she was hidden when a report had already taken her out of view", async () => {
+    const { db, founder, ananya, reportId } = await reported();
+
+    await resolveReport(db, founder.id, reportId, "suspended", LATER);
+
+    expect(await memberRow(db, ananya.id)).toMatchObject({ status: "suspended", lastOutOfViewAt: NOW });
+  });
+
   it("suspended: returns the fee of every conversation it ends with someone who paid to talk to her, named or not", async () => {
     const { db, ananya, rohit, introduction } = await introduced();
     const founder = await makeFounder(db);
@@ -864,6 +1192,19 @@ describe("deciding on a report", () => {
     expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
   });
 
+  it("does not keep a profile hidden for a waiting report that never hid it, such as the same reporter's second", async () => {
+    const { db, founder, ananya, rohit, reportId } = await reported();
+    const second = await reportMember(db, rohit.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, addHours(NOW, 0.5));
+    expect(second).toMatchObject({ ok: true, hiddenNow: false });
+
+    await resolveReport(db, founder.id, reportId, "dismissed", LATER);
+
+    // The second report still waits for a person, within its own clock, but it hides nothing on his word.
+    expect((await memberRow(db, ananya.id)).hiddenPendingReview).toBe(false);
+    const [waiting] = await db.select().from(reports).where(eq(reports.status, "open"));
+    expect(waiting.category).toBe("intimate_image");
+  });
+
   it.each(["dismissed", "warned", "suspended"] as const)(
     "%s: tells the reporter that the report was reviewed, and not what was decided",
     async (action) => {
@@ -884,5 +1225,75 @@ describe("deciding on a report", () => {
     expect(await resolveReport(db, founder.id, reportId, "suspended", LATER)).toMatchObject({ ok: true, refundedInr: 0 });
     const [report] = await db.select().from(reports);
     expect(report).toMatchObject({ status: "resolved", action: "suspended", subjectId: null, subjectRef: subjectRefFor(ananya.id) });
+  });
+});
+
+/**
+ * A lapse costs its answerer nothing when the asker went out of view at a
+ * moment inside his time to respond (`lapseLocksOut`). The date stored on her
+ * row is the moment she last went out of view, so it must not move while she
+ * is already out of view: a hide or a suspension after his time is not a
+ * moment she went out of view. Either way, his lapse is judged on his time
+ * alone, so nothing done to her account afterwards can lock him out or tell
+ * him about it.
+ */
+describe("the date a member went out of view, which a lapse is judged by", () => {
+  /**
+   * Ananya introduced herself to Rohit at NOW. An hour before his time ran
+   * out, Kabir's report hid her, so he could not answer her for part of it.
+   * Imran also answered her question.
+   */
+  async function hiddenDuringHisTime() {
+    const { db, ananya, rohit, question } = await introduced("offered");
+    const kabir = await makeAnswerer(db, { name: "Kabir" });
+    const imran = await makeAnswerer(db, { name: "Imran" });
+    await makeAnswer(db, question.id, kabir.id);
+    await makeAnswer(db, question.id, imran.id);
+    const hidden = addHours(NOW, RESPONSE_WINDOW_HOURS - 1);
+    const kabirs = await reportMember(db, kabir.id, { subjectId: ananya.id, category: "fake_or_impersonation", details: "" }, hidden);
+    if (!kabirs.ok || !kabirs.hiddenNow) throw new Error("Kabir's report should have hidden her");
+    const afterHisTime = addHours(NOW, RESPONSE_WINDOW_HOURS + 2);
+    // His lapse is free to begin with.
+    expect(await standingFromOffers(db, rohit.id, afterHisTime)).toBeNull();
+    return { db, ananya, rohit, imran, hidden, kabirsReport: kabirs.reportId, afterHisTime };
+  }
+
+  it("does not move when another member's first report hides her again after his time, and his lapse stays free", async () => {
+    const { db, ananya, rohit, imran, hidden, afterHisTime } = await hiddenDuringHisTime();
+
+    const imrans = await reportMember(db, imran.id, { subjectId: ananya.id, category: "intimate_image", details: "" }, afterHisTime);
+
+    expect(imrans).toMatchObject({ ok: true, hiddenNow: true });
+    expect((await memberRow(db, ananya.id)).lastOutOfViewAt).toEqual(hidden);
+    expect(await standingFromOffers(db, rohit.id, addHours(afterHisTime, 1))).toBeNull();
+    expect(await unsettledLockoutUntil(db, rohit.id, addHours(afterHisTime, 1))).toBeNull();
+  });
+
+  it("does not move when she is suspended after his time while still hidden, and his lapse stays free", async () => {
+    const { db, ananya, rohit, hidden, kabirsReport, afterHisTime } = await hiddenDuringHisTime();
+    const founder = await makeFounder(db);
+
+    await resolveReport(db, founder.id, kabirsReport, "suspended", afterHisTime);
+
+    expect(await memberRow(db, ananya.id)).toMatchObject({ status: "suspended", lastOutOfViewAt: hidden });
+    expect(await standingFromOffers(db, rohit.id, addHours(afterHisTime, 1))).toBeNull();
+    expect(await unsettledLockoutUntil(db, rohit.id, addHours(afterHisTime, 1))).toBeNull();
+  });
+});
+
+describe("what the report form says before anyone sends a report", () => {
+  it("names both kinds that hide a profile at once, and every case in which they hide nobody", () => {
+    for (const category of AUTO_HIDE_CATEGORIES) expect(REPORT_FORM_NOTE).toContain(REPORT_CATEGORY_LABELS[category]);
+    // A reporter's second report about someone one of theirs already hid (`mayHideOnTheirWord`).
+    expect(REPORT_FORM_NOTE).toContain("once for each person you report");
+    // A reporter who is paused or hidden themselves.
+    expect(REPORT_FORM_NOTE).toContain("your own profile is paused or hidden");
+    // Through an answer, someone his screens do not name through it (`reportByAnswer`).
+    expect(REPORT_FORM_NOTE).toContain("only after they introduced themselves to you through that answer");
+    expect(REPORT_FORM_NOTE).toContain("while that introduction lasts or once you have replied to it");
+  });
+
+  it("is written in plain words, with no dash or exclamation mark", () => {
+    expect(REPORT_FORM_NOTE).not.toMatch(/[\u2014\u2013!]/);
   });
 });

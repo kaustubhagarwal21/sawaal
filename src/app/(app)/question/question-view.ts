@@ -24,11 +24,17 @@ import { formatDay, formatDayAndTime } from "./dates";
 
 // ------------------------------------------------------------- one answer
 
-export type AnswerState = "undecided" | "kept" | "passed" | "introduced" | "timed_out";
+export type AnswerState = "undecided" | "kept" | "passed" | "introduced" | "timed_out" | "taken_back";
 
-/** Where an answer stands for her. Her decision comes first: an answer that timed out was never decided on. */
-export function answerState(answer: Pick<AnswerForAsker, "decision" | "timedOut">): AnswerState {
+/**
+ * Where an answer stands for her. Her introduction comes first. Then whether
+ * its writer took it back, which ends whatever her keep or pass still allowed
+ * (and is never shown as "not read in time"). Then her decision: an answer
+ * that timed out was never decided on.
+ */
+export function answerState(answer: Pick<AnswerForAsker, "decision" | "timedOut" | "takenBack">): AnswerState {
   if (answer.decision === "introduce") return "introduced";
+  if (answer.takenBack) return "taken_back";
   if (answer.decision === "keep") return "kept";
   if (answer.decision === "pass") return "passed";
   return answer.timedOut ? "timed_out" : "undecided";
@@ -69,8 +75,8 @@ export function justMarked(readAt: Date | null, now: Date): boolean {
   return age >= 0 && age < JUST_MARKED_MS;
 }
 
-/** Answers still waiting for her decision. One that timed out is not waiting for anything. */
-export function undecidedCount(answers: readonly Pick<AnswerForAsker, "decision" | "timedOut">[]): number {
+/** Answers still waiting for her decision. One that timed out, or that its writer took back, is not waiting for anything. */
+export function undecidedCount(answers: readonly Pick<AnswerForAsker, "decision" | "timedOut" | "takenBack">[]): number {
   return answers.filter((answer) => answerState(answer) === "undecided").length;
 }
 
@@ -78,7 +84,7 @@ export function introductionsLeft(question: Pick<QuestionForAsker, "introduction
   return Math.max(0, question.introductionsAllowed - question.introductionsUsed);
 }
 
-type Decidable = Pick<AnswerForAsker, "decision" | "timedOut" | "profileOpen">;
+type Decidable = Pick<AnswerForAsker, "decision" | "timedOut" | "takenBack" | "profileOpen">;
 
 /**
  * Whether to offer "Introduce myself" on an answer: one she has not decided
@@ -113,6 +119,16 @@ export function followupStatusSentence(status: FollowupStatus): string | null {
   }
   if (status.kind === "expired") return `No reply came within ${FOLLOWUP_REPLY_HOURS} hours.`;
   return null;
+}
+
+/**
+ * The line under her follow-up while it has no reply. Once its writer took
+ * the answer back the follow-up no longer waits for him (the server refuses a
+ * reply), so she is not told that one may still come.
+ */
+export function followupLine(followup: Followup, takenBack: boolean, now: Date): string | null {
+  if (followup.reply === null && takenBack) return "No reply will come: its writer took the answer back.";
+  return followupStatusSentence(followupStatus(followup, now));
 }
 
 /**
@@ -170,6 +186,7 @@ export function introductionLinkLabel(status: IntroductionStatus): string {
 export function answerNote(answer: Decidable & Pick<AnswerForAsker, "introduction">, firstName: string | null): string | null {
   const state = answerState(answer);
   if (state === "timed_out") return "Not read in time, so it went back to its writer. Nothing more can be done with it.";
+  if (state === "taken_back") return "Its writer took this answer back. You can still read it, but nothing more can be done with it.";
   if (state === "passed") return "Passed. Its writer is told only that it was read.";
   if (state === "introduced" && answer.introduction !== null) {
     return introductionSentence(answer.introduction.status, firstName);
@@ -204,7 +221,7 @@ export function questionStatusLine(
  */
 export function questionSettled(question: {
   acceptingAnswers: boolean;
-  answers: readonly Pick<AnswerForAsker, "decision" | "timedOut">[];
+  answers: readonly Pick<AnswerForAsker, "decision" | "timedOut" | "takenBack">[];
 }): boolean {
   return undecidedCount(question.answers) === 0 && (question.answers.length > 0 || !question.acceptingAnswers);
 }
@@ -223,22 +240,45 @@ export function filtersInWords(filters: WhoMayAnswer): string {
   return `Who may answer: ${parts.join("; ")}.`;
 }
 
+/** The introduction rule in three pieces: `terms` is the words that name the terms, or null when it names none. */
+export type IntroductionRuleParts = { before: string; terms: string | null; after: string };
+
 /**
  * Said once on the page: how many introductions a question allows, and what
  * an introduction can cost the person who receives it. She should know that
- * his yes may cost him money before she sends one.
+ * his yes may cost him money before she sends one. The fee comes back in
+ * several cases; one line cannot hold them all, so it gives the one her
+ * silence decides and sends her to the terms for the rest.
+ *
+ * In pieces so that the page can make the words that name the terms a link
+ * to /legal/terms, as the line he reads before answering does: nothing else
+ * on her signed-in screens leads there. Once the limit is reached the line is
+ * about the limit alone and names no terms.
  */
-export function introductionRuleSentence(used: number, allowed: number): string {
+export function introductionRuleParts(used: number, allowed: number): IntroductionRuleParts {
   if (used >= allowed) {
-    return `One question can lead to at most ${allowed} introductions, and this one has led to ${used}.`;
+    return {
+      before: `One question can lead to at most ${allowed} introductions, and this one has led to ${used}.`,
+      terms: null,
+      after: "",
+    };
   }
   const made = used > 0 ? ` You have made ${used}.` : "";
   const firstFree = FIRST_INTRODUCTION_FREE ? " (their first introduction is free)" : "";
-  return (
-    `One question can lead to at most ${allowed} introductions.${made} ` +
-    `The person you introduce yourself to pays Rs ${INTRODUCTION_FEE_INR} only if they say yes${firstFree}, ` +
-    `and gets it back if you send nothing within ${REFUND_IF_SILENT_DAYS} days.`
-  );
+  return {
+    before:
+      `One question can lead to at most ${allowed} introductions.${made} ` +
+      `The person you introduce yourself to pays Rs ${INTRODUCTION_FEE_INR} only if they say yes${firstFree}, ` +
+      "and gets it back in the cases listed in ",
+    terms: "the terms",
+    after: `, for example if you send nothing within ${REFUND_IF_SILENT_DAYS} days of their yes.`,
+  };
+}
+
+/** The same line as one piece of text. */
+export function introductionRuleSentence(used: number, allowed: number): string {
+  const { before, terms, after } = introductionRuleParts(used, allowed);
+  return `${before}${terms ?? ""}${after}`;
 }
 
 /** Rows of one question's answers, as the server's reading rows give them. */

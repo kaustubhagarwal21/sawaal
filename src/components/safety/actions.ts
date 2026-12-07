@@ -6,6 +6,7 @@ import { done, problem, type FormState } from "@/lib/form-state";
 import { memberContext } from "@/server/context";
 import { blockByAnswer, blockMember, reportByAnswer, reportMember } from "@/server/safety";
 
+import { BLOCKED_SENTENCE, blockedSentence, reportFiledSentence } from "./sentences";
 import { introductionFromForm, targetFromForm } from "./target";
 
 /**
@@ -24,16 +25,23 @@ export async function blockAction(_previous: FormState, formData: FormData): Pro
   const target = targetFromForm(formData);
   if (!target) return problem(NO_TARGET);
 
-  const result =
-    target.kind === "member"
-      ? await blockMember(db, member.userId, target.memberId, now)
-      : await blockByAnswer(db, member.userId, target.answerId, now);
-  if (!result.ok) return problem(result.message);
+  // Through an answer the server blocks the person who asked only if he has
+  // been told who she is; otherwise it takes his answer back, and says so.
+  let sentence = BLOCKED_SENTENCE;
+  if (target.kind === "member") {
+    const blocked = await blockMember(db, member.userId, target.memberId, now);
+    if (!blocked.ok) return problem(blocked.message);
+  } else {
+    const result = await blockByAnswer(db, member.userId, target.answerId, now);
+    if (!result.ok) return problem(result.message);
+    sentence = blockedSentence(result.outcome);
+  }
 
-  // A block ends introductions and closes profiles, so the screen behind the
-  // menu must be drawn again from what is now true.
+  // A block ends introductions and closes profiles, and taking an answer back
+  // closes what it opened, so the screen behind the menu must be drawn again
+  // from what is now true.
   refresh();
-  return done("Blocked. Neither of you can see the other here any more.");
+  return done(sentence);
 }
 
 export async function reportAction(_previous: FormState, formData: FormData): Promise<FormState> {
@@ -58,9 +66,5 @@ export async function reportAction(_previous: FormState, formData: FormData): Pr
 
   // No refresh here: a report that hides a profile at once would otherwise
   // pull the page out from under the sentence that explains what happened.
-  return done(
-    result.hiddenNow
-      ? "Thank you. Your report has been sent and a person will read it. Their profile is hidden from everyone until then."
-      : "Thank you. Your report has been sent and a person will read it.",
-  );
+  return done(reportFiledSentence(result.hiddenNow));
 }

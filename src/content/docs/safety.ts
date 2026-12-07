@@ -92,8 +92,9 @@ export const SAFETY_DOC: Doc = {
     {
       heading: "Blocking, reporting and withdrawing",
       paragraphs: [
-        "Block: on every profile, answer and conversation. It ends every view between the two of you at once, in both directions, and that person is never shown your questions again. They are not told.",
-        "Report: in the same places. You choose a category and say what happened. You can block and report together.",
+        "Block: on every profile and conversation, and beside every answer you read. It ends every view between the two of you at once, in both directions, and that person is never shown your questions again. They are not told.",
+        "If you answered someone's question and they have not introduced themselves to you, you have not been told who they are, so you cannot block them. Instead, the line for that answer on your Seen by list lets you stop showing your profile to them through it. That is not a block: a question they ask later can still reach you. An introduction that ended before you replied leaves them unnamed too, so its page offers a report and no block.",
+        "Report: wherever Block is, and on the page of an introduction that ended before you replied. You choose a category and say what happened. You can block and report together where both are offered.",
         "Withdraw: if you introduced yourself to someone, you can take it back at any time, before or after their yes. Their view of your profile ends at that moment. Your Seen by list shows everyone who can see you right now, with a withdraw button beside each introduction.",
         "Step back and close: if someone introduced themselves to you, you can step back instead of saying yes, and either of you can close a conversation later. Nobody is owed an explanation.",
         `If you do not respond to an introduction within ${RESPONSE_WINDOW_HOURS} hours, it lapses, your view ends, and you cannot write answers for ${NO_RESPONSE_LOCKOUT_DAYS} days. Stepping back is kinder and costs you nothing.`,

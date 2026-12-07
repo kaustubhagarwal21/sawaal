@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import { ALLOWANCE_MAX, ANSWERS_PER_QUESTION, FAIR_DRAW_HOURS, QUESTION_OPEN_DAYS } from "@/config/rules";
+import { ALLOWANCE_MAX, ANSWERS_PER_QUESTION, FAIR_DRAW_HOURS, QUESTION_OPEN_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import { findCard } from "@/content/question-cards";
 import type { Db } from "@/db";
 import { answers, blocks, introductions, members, questionOffers, questions } from "@/db/schema";
@@ -318,8 +318,12 @@ describe("why he cannot answer", () => {
     expect(await whyCannotAnswer(db, rohit.id, oneMore.id, NOW)).toBe("no_allowance");
     expect(await openQuestionsFor(db, rohit.id, NOW)).toEqual([]);
 
-    // One of his answers was not read in time, so its slot is returned to him.
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, used[0].id));
+    // One of his answers was taken back: that returns nothing.
+    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, used[1].id));
+    expect(await whyCannotAnswer(db, rohit.id, oneMore.id, NOW)).toBe("no_allowance");
+
+    // One was not read in time, so its slot is returned to him (marked as the job marks it, at the end of its days).
+    await db.update(answers).set({ slotReturnedAt: addDays(NOW, UNREAD_RETURN_DAYS) }).where(eq(answers.id, used[0].id));
     expect(await whyCannotAnswer(db, rohit.id, oneMore.id, NOW)).toBeNull();
     expect((await openQuestionsFor(db, rohit.id, NOW)).map((item) => item.questionId)).toEqual([oneMore.id]);
   });

@@ -108,10 +108,20 @@ export const WAIVERS_PER_YEAR = 1;
 /** "A year" for the purpose of the yearly waiver: a rolling 365 days, not the calendar year. */
 export const WAIVER_YEAR_DAYS = 365;
 
-/** The fee goes back to its source if she never replies after his yes. */
+/**
+ * He paid to be answered: if she writes nothing for this many days after his
+ * yes, the fee goes back to where it came from. This is one of several cases;
+ * the terms (src/content/docs/terms.ts, "Refunds") list them all.
+ */
 export const REFUND_IF_SILENT_DAYS = 7;
 
-/** It also goes back if she withdraws within this many hours of his yes. */
+/**
+ * It also goes back if she ends the introduction in any way (withdrawing,
+ * closing or blocking) within this many hours of his yes, whatever was said:
+ * one line and a goodbye is not the conversation he paid for. If she has
+ * written nothing since his yes, any ending by her returns it, however late
+ * (refundWhenAskerEnds in src/server/refunds.ts).
+ */
 export const REFUND_IF_WITHDRAWN_HOURS = 24;
 
 // ------------------------------------------------------- roles and the city

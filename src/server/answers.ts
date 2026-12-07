@@ -16,6 +16,7 @@ import {
 } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, introductions, members, questions } from "@/db/schema";
+import { wasTakenBack } from "@/lib/answer-return";
 import { checkAnswerText, findContactDetails, tidy } from "@/lib/text-checks";
 import { addDays, addHours } from "@/lib/time";
 
@@ -24,7 +25,7 @@ import { findMember } from "./facts";
 import { CANNOT_MEET_MESSAGE } from "./introductions";
 import { notify, recordEvent } from "./notices";
 import { fail, type Result } from "./result";
-import { isBlockedEitherWay, profileAccess, wentBackUnread } from "./visibility";
+import { isBlockedEitherWay, outOfHerHands, profileAccess, wentBackUnread } from "./visibility";
 
 /**
  * Answers: writing one, and what the asker then does with it.
@@ -180,10 +181,31 @@ async function isSuspended(db: Db, memberId: string): Promise<boolean> {
 
 const NOT_READ_IN_TIME = "This answer was not read in time and has gone back to its writer.";
 
+/**
+ * Her refusal for an answer its writer took back ("Stop showing my profile to
+ * this person"). She may still read it, and nothing more: no keep, pass, tag
+ * or follow-up, and no introduction (introductions.ts says the same in its
+ * own words). The words are the same whoever she is.
+ */
+const TAKEN_BACK = "Its writer took this answer back, so nothing more can be done with it.";
+
+/**
+ * Her tags on an answer are fixed when she first decides on it. The Readout
+ * counts tags only from decided answers, a whole block of readers at a time,
+ * and a block once shown must never change (readout.ts): a tag changed after
+ * the decision would change a block he has already seen, and the difference
+ * would be that one reader's tags.
+ */
+const TAGS_FIXED = "Your tags on this answer were fixed when you decided on it, so they can no longer change.";
+
 /** Returns the tags if every one is from the fixed list, otherwise null. */
 function knownTags(tags: readonly string[]): AnswerTag[] | null {
   if (tags.some((tag) => !(ANSWER_TAGS as readonly string[]).includes(tag))) return null;
   return ANSWER_TAGS.filter((tag) => tags.includes(tag));
+}
+
+function sameTags(a: readonly AnswerTag[], b: readonly AnswerTag[]): boolean {
+  return a.length === b.length && a.every((tag) => b.includes(tag));
 }
 
 /**
@@ -225,7 +247,8 @@ async function settle(
       // had changed her mind. It also stops "keep" from holding on to
       // someone's profile for ever by keeping it again.
       decidedAt: answer.decidedAt ?? now,
-      ...(change.tags ? { tags: change.tags } : {}),
+      // Tags go with her first decision only (see `TAGS_FIXED`).
+      ...(change.tags && answer.decision === null ? { tags: change.tags } : {}),
     })
     .where(eq(answers.id, answer.id));
 
@@ -254,7 +277,9 @@ async function settle(
  * pass, within `KEEP_DAYS` of keeping it; a pass is final, and so is an
  * introduction.
  *
- * Leave `tags` out to keep whatever tags the answer already has.
+ * Leave `tags` out to keep whatever tags the answer already has. Tags can be
+ * given only with her first decision: from then on they are fixed, and a
+ * later decision may repeat them but not change them.
  */
 export async function decideAnswer(
   db: Db,
@@ -265,7 +290,15 @@ export async function decideAnswer(
 ): Promise<
   Result<
     object,
-    "not_yours" | "suspended" | "bad_decision" | "bad_tags" | "already_decided" | "timed_out" | "keep_expired"
+    | "not_yours"
+    | "suspended"
+    | "bad_decision"
+    | "bad_tags"
+    | "already_decided"
+    | "taken_back"
+    | "timed_out"
+    | "keep_expired"
+    | "tags_fixed"
   >
 > {
   return db.transaction(async (tx) => {
@@ -285,12 +318,16 @@ export async function decideAnswer(
     if (held.answer.decision === "introduce" || held.answer.decision === "pass") {
       return fail("already_decided", "You have already decided on this answer.");
     }
+    if (wasTakenBack(held.answer)) return fail("taken_back", TAKEN_BACK);
     if (wentBackUnread(held.answer, now)) return fail("timed_out", NOT_READ_IN_TIME);
     if (!decisionCanChange(held.answer.decidedAt, now)) {
       return fail(
         "keep_expired",
         `You kept this answer more than ${KEEP_DAYS} days ago, so your decision on it can no longer change.`,
       );
+    }
+    if (tags !== undefined && held.answer.decision !== null && !sameTags(tags, held.answer.tags)) {
+      return fail("tags_fixed", TAGS_FIXED);
     }
 
     await settle(tx, held, { decision, tags }, now);
@@ -301,7 +338,10 @@ export async function decideAnswer(
 /**
  * One tap on a tag: turns it on if it was off, off if it was on, and changes
  * nothing else. Tags reach the writer only in his Readout, added up across
- * several readers.
+ * several readers, and only once she has decided on the answer.
+ *
+ * Tagging is open until her first decision on the answer (keep, pass or
+ * introducing herself) and closed from then on: see `TAGS_FIXED`.
  *
  * Only the tapped tag comes from the screen. It is turned on or off against
  * the tags as stored, with the answer's row held, so two taps in quick
@@ -314,15 +354,19 @@ export async function tagAnswer(
   answerId: string,
   tag: string,
   now: Date,
-): Promise<Result<{ tags: AnswerTag[] }, "not_yours" | "suspended" | "bad_tags" | "timed_out">> {
+): Promise<
+  Result<{ tags: AnswerTag[] }, "not_yours" | "suspended" | "bad_tags" | "taken_back" | "timed_out" | "tags_fixed">
+> {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
     if (await isSuspended(tx, askerId)) return fail("suspended", SUSPENDED);
     const known = knownTags([tag]);
     if (known === null || known.length !== 1) return fail("bad_tags", "That tag is not one we know.");
+    if (wasTakenBack(held.answer)) return fail("taken_back", TAKEN_BACK);
     // Like a decision, a tag is a reading of the answer, and this one went unread.
     if (wentBackUnread(held.answer, now)) return fail("timed_out", NOT_READ_IN_TIME);
+    if (held.answer.decision !== null) return fail("tags_fixed", TAGS_FIXED);
     const [tapped] = known;
 
     const stored = held.answer.tags;
@@ -358,7 +402,8 @@ export async function passTheRest(
       .for("update");
     // An answer that has waited too long has gone back to its writer, even
     // before the job has written it down: it was not read, so it is not passed.
-    const stillHers = undecided.filter((answer) => !wentBackUnread(answer, now));
+    // (One its writer took back carries the mark, and is not even selected.)
+    const stillHers = undecided.filter((answer) => !outOfHerHands(answer, now));
     for (const answer of stillHers) {
       await settle(tx, { answer, askerId, questionText: question.text }, { decision: "pass" }, now);
     }
@@ -393,13 +438,20 @@ export async function askFollowup(
   text: string,
   now: Date,
 ): Promise<
-  Result<object, "not_yours" | "suspended" | "not_kept" | "already_asked" | "too_late" | "blocked" | "bad_text">
+  Result<
+    object,
+    "not_yours" | "suspended" | "taken_back" | "not_kept" | "already_asked" | "too_late" | "blocked" | "bad_text"
+  >
 > {
   return db.transaction(async (tx) => {
     const held = await holdAnswerToMyQuestion(tx, askerId, answerId);
     if (!held) return fail("not_yours", NOT_YOURS);
     if (await isSuspended(tx, askerId)) return fail("suspended", SUSPENDED);
     const { answer, questionText } = held;
+    // Refused by name, not left to the check on seeing him below: she may
+    // still see him through something else between them (another of his
+    // answers, an introduction), and this answer must reach him no more.
+    if (wasTakenBack(answer)) return fail("taken_back", TAKEN_BACK);
 
     const keptUntil = answer.decidedAt === null ? null : addDays(answer.decidedAt, KEEP_DAYS);
     if (answer.decision !== "keep" || keptUntil === null || keptUntil <= now) {
@@ -446,6 +498,10 @@ export async function askFollowup(
 /**
  * The answerer replies to the follow-up on his own answer. It costs him
  * nothing from his allowance: she asked, so the turn is hers.
+ *
+ * Once he has taken the answer back, its follow-up no longer waits for him:
+ * that answer is not to reach her again. Refusing him for it tells him
+ * nothing, since he did it himself.
  */
 export async function replyToFollowup(
   db: Db,
@@ -453,13 +509,16 @@ export async function replyToFollowup(
   answerId: string,
   text: string,
   now: Date,
-): Promise<Result<object, "not_yours" | "suspended" | "nothing_to_reply_to" | "too_late" | "bad_text">> {
+): Promise<Result<object, "not_yours" | "suspended" | "taken_back" | "nothing_to_reply_to" | "too_late" | "bad_text">> {
   return db.transaction(async (tx) => {
     const held = await holdAnswer(tx, answerId);
     if (!held || held.answer.answererId !== answererId) return fail("not_yours", "That is not one of your answers.");
     // Refusing him for his own suspension tells him nothing about her.
     if (await isSuspended(tx, answererId)) return fail("suspended", SUSPENDED);
     const { answer } = held;
+    if (wasTakenBack(answer)) {
+      return fail("taken_back", "You took this answer back, so its follow-up no longer waits for your reply.");
+    }
 
     if (answer.followupText === null || answer.followupAskedAt === null || answer.followupReply !== null) {
       return fail("nothing_to_reply_to", "There is no follow-up question waiting for a reply on this answer.");
@@ -498,6 +557,8 @@ export async function replyToFollowup(
  * read              she has decided, and that is all he is told
  * not_read_in_time  she did not get to it; the slot went back to him
  * introduced        she introduced herself
+ * taken_back        he took it back ("Stop showing my profile to this
+ *                   person"); it still counts against his week
  *
  * There is nothing here about the asker, and no trace of keep or pass:
  * a kept answer and a passed one look exactly the same.
@@ -507,7 +568,7 @@ export type MyAnswer = {
   questionText: string;
   text: string;
   createdAt: Date;
-  state: "waiting" | "read" | "not_read_in_time" | "introduced";
+  state: "waiting" | "read" | "not_read_in_time" | "introduced" | "taken_back";
   followup: { text: string; askedAt: Date; reply: string | null; repliedAt: Date | null; replyDueAt: Date } | null;
   introductionId: string | null;
 };
@@ -517,6 +578,10 @@ function stateOf(
   introductionId: string | null,
   now: Date,
 ): MyAnswer["state"] {
+  // His own last act on it comes first. (An answer is taken back only when no
+  // introduction through it names her, so one with an introduction here is
+  // one that ended before he replied.)
+  if (wasTakenBack(answer)) return "taken_back";
   if (introductionId !== null) return "introduced";
   if (wentBackUnread(answer, now)) return "not_read_in_time";
   if (answer.readAt !== null || answer.decision !== null) return "read";

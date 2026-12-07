@@ -6,6 +6,9 @@ import type { Verification } from "@/config/options";
 import type { Db } from "@/db";
 import { consents, members } from "@/db/schema";
 
+import { PRIVACY_CHOICES_SET, choicesReplacedBy } from "./apart";
+import { recordEvent } from "./notices";
+
 /**
  * The consent ledger.
  *
@@ -188,11 +191,14 @@ export async function missingRequiredConsents(
  * consent is gone and the profile is still live.
  *
  * The college is the one import that is optional, so withdrawing it pauses
- * nothing; instead the college itself is removed, with the two choices that
- * used it. A withdrawn consent that left the data in place, still shown and
- * still used to keep classmates apart, would withdraw nothing. (The required
- * imports stay stored while the profile is paused, unused and shown to
- * nobody, until the consent is given again or the account is deleted.)
+ * nothing; instead the college is removed from the profile, with the two
+ * choices that used it (see removeCollege): it is no longer shown, and no
+ * question posted afterwards is judged with it. What stays is a keyed hash
+ * of it in the dated records of these choices, read only to judge the
+ * questions that were already open as they were posted, so that withdrawing
+ * cannot be used to learn who asked one. (The required imports stay stored
+ * while the profile is paused, unused and shown to nobody, until the consent
+ * is given again or the account is deleted.)
  */
 export async function withdrawConsent(
   db: Db,
@@ -202,12 +208,7 @@ export async function withdrawConsent(
 ): Promise<{ paused: boolean }> {
   return db.transaction(async (tx) => {
     await recordConsent(tx, userId, item, false, now);
-    if (item === "import:college") {
-      await tx
-        .update(members)
-        .set({ college: null, showCollege: false, hideFromCollege: false })
-        .where(eq(members.userId, userId));
-    }
+    if (item === "import:college") await removeCollege(tx, userId, now);
 
     const rows = await tx
       .select({ status: members.status, verification: members.verification })
@@ -226,6 +227,51 @@ export async function withdrawConsent(
       .where(and(eq(members.userId, userId), eq(members.status, "active")))
       .returning({ userId: members.userId });
     return { paused: paused.length > 0 };
+  });
+}
+
+/**
+ * Removes the college, with its tick and the choice to show it.
+ *
+ * The college and the tick are what keep classmates apart, so their removal
+ * is a change of choices like any other and is recorded the same way, with
+ * what it replaced (src/server/apart.ts). Every question already open then
+ * goes on being judged with the college and the tick in force when it reached
+ * each of the two people: withdrawing can neither show him a question a
+ * classmate kept from him, nor show her question to the classmates it was
+ * kept from, and so it says nothing about who asked what. Questions posted
+ * afterwards are judged without the college. The record holds the college
+ * only as a keyed hash, as every record of these choices does
+ * (choicesReplacedBy); the Account page and the privacy page tell the member
+ * that this much stays.
+ *
+ * Call it inside the transaction that records the withdrawal. The row is held
+ * while it is read, so a privacy save at the same moment cannot claim to have
+ * replaced the same choices.
+ */
+async function removeCollege(tx: Db, userId: string, now: Date): Promise<void> {
+  const [held] = await tx.select().from(members).where(eq(members.userId, userId)).for("update");
+  if (!held) return;
+  await tx
+    .update(members)
+    .set({ college: null, showCollege: false, hideFromCollege: false })
+    .where(eq(members.userId, userId));
+
+  // While joining, no question has reached the member yet, so there is no
+  // judgement to protect; and the joining steps read this record as "the
+  // privacy step was sent", which a withdrawal is not.
+  if (held.status === "onboarding") return;
+  await recordEvent(tx, {
+    type: PRIVACY_CHOICES_SET,
+    userId,
+    meta: {
+      hideFromCollege: false,
+      hideFromEmployer: held.hideFromEmployer,
+      hideFromHomeState: held.hideFromHomeState,
+      collegeWithdrawn: true,
+      before: choicesReplacedBy(held),
+    },
+    now,
   });
 }
 

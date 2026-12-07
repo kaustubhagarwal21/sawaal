@@ -6,6 +6,7 @@ import { WEEK_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, members, questions } from "@/db/schema";
 import { cityCapacity, placesFree, weeklyAllowance } from "@/lib/allowance";
+import { slotCameBack } from "@/lib/answer-return";
 import { addDays } from "@/lib/time";
 
 /**
@@ -66,16 +67,23 @@ export async function cityNumbers(db: Db, city: string, now: Date): Promise<City
 
 /**
  * How many of this week's answers a member has used. An answer counts from
- * the moment it is written until its slot is returned (which happens when
- * the asker did not get to it in time).
+ * the moment it is written until its slot is returned, which happens only
+ * when the asker did not get to it in time (`slotCameBack`).
+ *
+ * An answer he took back himself still counts. The same column marks it, so
+ * the two are told apart by the one test made for that (src/lib/answer-return.ts):
+ * if taking an answer back returned its slot, a writer could be read, take
+ * the answer back and write again, and so have more of her attention than the
+ * allowance gives anyone. A member writes only a few answers in a week, so
+ * they are read here and counted with that test rather than repeated in SQL.
  */
 export async function answersUsedThisWeek(db: Db, memberId: string, now: Date): Promise<number> {
   const weekAgo = addDays(now, -WEEK_DAYS);
-  const [used] = await db
-    .select({ n: count() })
+  const written = await db
+    .select({ decision: answers.decision, slotReturnedAt: answers.slotReturnedAt, createdAt: answers.createdAt })
     .from(answers)
-    .where(and(eq(answers.answererId, memberId), gt(answers.createdAt, weekAgo), isNull(answers.slotReturnedAt)));
-  return used.n;
+    .where(and(eq(answers.answererId, memberId), gt(answers.createdAt, weekAgo)));
+  return written.filter((answer) => !slotCameBack(answer)).length;
 }
 
 export async function answersLeftThisWeek(db: Db, memberId: string, city: string, now: Date): Promise<number> {

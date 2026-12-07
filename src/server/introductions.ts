@@ -12,7 +12,8 @@ import {
   RESPONSE_WINDOW_HOURS,
 } from "@/config/rules";
 import type { Db } from "@/db";
-import { answers, introductions, members, messages, questions, users } from "@/db/schema";
+import { answers, blocks, introductions, members, messages, questions, users } from "@/db/schema";
+import { wasTakenBack } from "@/lib/answer-return";
 import { isId } from "@/lib/ids";
 import { findContactDetails, tidy } from "@/lib/text-checks";
 import { addDays, addHours } from "@/lib/time";
@@ -23,9 +24,10 @@ import { isLiveAt, lapseLocksOut, lockoutEndsFor, respondByFor, statusAt } from 
 import { notify, recordEvent } from "./notices";
 import { chargeIntroductionFee, feeFor, type Fee, type PaymentSimulation } from "./payments";
 import { firstNameOf } from "./profiles";
-import { refundIntroductionFee, refundWhenAskerEnds } from "./refunds";
+import { refundIntroductionFee, refundWhenAnswererEnds, refundWhenAskerEnds } from "./refunds";
 import { fail, type Result } from "./result";
-import { isBlockedEitherWay, profileAccess } from "./visibility";
+import { introductionNamesHer } from "./safety";
+import { isBlockedEitherWay, profileAccess, wentBackUnread } from "./visibility";
 
 /**
  * Introductions: the step at which two people stop being anonymous.
@@ -89,6 +91,7 @@ const END_REASON_TOO_LONG = `A reason can be at most ${END_REASON_MAX_CHARS} cha
 export type IntroduceError =
   | "not_yours"
   | "already_decided"
+  | "taken_back"
   | "keep_expired"
   | "timed_out"
   | "not_allowed"
@@ -100,15 +103,27 @@ type AnswerState = {
   decision: "introduce" | "keep" | "pass" | null;
   decidedAt: Date | null;
   slotReturnedAt: Date | null;
+  createdAt: Date;
 };
 
 /**
  * Why this answer can no longer lead to an introduction, or null if it can:
  * undecided and not yet returned to its writer, or kept within `KEEP_DAYS`.
+ *
+ * "Returned" is judged as every other path judges it (`wentBackUnread`): an
+ * answer left undecided for `UNREAD_RETURN_DAYS` has gone back, whether or
+ * not the job that writes `slotReturnedAt` has run. He has already been told
+ * it was not read in time, so it must not then bring him an introduction.
+ *
+ * Nor can an answer its writer took back: he stopped showing his profile
+ * through it ("Stop showing my profile to this person"), kept or not.
  */
 function whyAnswerCannotLead(answer: AnswerState, now: Date) {
   if (answer.decision === "introduce" || answer.decision === "pass") {
     return fail("already_decided", "You have already decided on this answer.");
+  }
+  if (wasTakenBack(answer)) {
+    return fail("taken_back", "Its writer took this answer back, so it can no longer lead to an introduction.");
   }
   if (answer.decision === "keep" && (answer.decidedAt === null || addDays(answer.decidedAt, KEEP_DAYS) <= now)) {
     return fail(
@@ -116,7 +131,7 @@ function whyAnswerCannotLead(answer: AnswerState, now: Date) {
       `A kept answer can lead to an introduction for ${KEEP_DAYS} days, and that time has passed.`,
     );
   }
-  if (answer.slotReturnedAt !== null) {
+  if (wentBackUnread(answer, now)) {
     return fail(
       "timed_out",
       "This answer was not read in time and its writer has moved on, so it can no longer lead to an introduction.",
@@ -149,6 +164,7 @@ export async function introduce(
       decision: answers.decision,
       decidedAt: answers.decidedAt,
       slotReturnedAt: answers.slotReturnedAt,
+      createdAt: answers.createdAt,
       askerId: questions.askerId,
       questionText: questions.text,
     })
@@ -208,6 +224,7 @@ export async function introduce(
         decidedAt: answers.decidedAt,
         readAt: answers.readAt,
         slotReturnedAt: answers.slotReturnedAt,
+        createdAt: answers.createdAt,
       })
       .from(answers)
       .where(eq(answers.id, answerId))
@@ -505,7 +522,10 @@ export type CloseError = "not_yours" | "not_open" | "bad_text";
  *
  * When she closes it, the refund rule of a withdrawal applies: the button she
  * chose must not decide whether he is refunded. When he closes it, he chose
- * to end what he paid for, so nothing goes back.
+ * to end what he paid for, so nothing goes back, unless her silence had
+ * already earned him the fee back (`refundWhenAnswererEnds`): a refund that
+ * was owed is paid here, in the same transaction, rather than lost because
+ * the job that pays it had not run yet.
  */
 export async function closeIntroduction(
   db: Db,
@@ -523,7 +543,10 @@ export async function closeIntroduction(
     const endReason = checkEndReason(reason);
     if (!endReason.ok) return fail("bad_text", END_REASON_TOO_LONG);
 
-    const refundReason = introduction.askerId === userId ? await refundWhenAskerEnds(tx, introduction, now) : null;
+    const refundReason =
+      introduction.askerId === userId
+        ? await refundWhenAskerEnds(tx, introduction, now)
+        : await refundWhenAnswererEnds(tx, introduction, now);
     await tx
       .update(introductions)
       .set({ status: "closed", endedAt: now, endedBy: userId, endReason: endReason.text })
@@ -545,29 +568,71 @@ export async function closeIntroduction(
 
 export type MarkMetError = "not_yours" | "not_open";
 
-/** What `blockMember` in safety.ts writes as the reason when a block ends an introduction. */
-const ENDED_BY_A_BLOCK = "blocked";
+/**
+ * The blocks between the two people of an introduction, as one of them sees
+ * it: when they blocked the other (`byMe`) and when the other blocked them
+ * (`byOther`), or null for none.
+ */
+export type BlocksBetween = { byMe: Date | null; byOther: Date | null };
+
+/** When `viewerId` and `otherId` blocked each other, if they did. */
+async function blocksBetween(db: Db, viewerId: string, otherId: string): Promise<BlocksBetween> {
+  const rows = await db
+    .select({ blockerId: blocks.blockerId, at: blocks.at })
+    .from(blocks)
+    .where(
+      or(
+        and(eq(blocks.blockerId, viewerId), eq(blocks.blockedId, otherId)),
+        and(eq(blocks.blockerId, otherId), eq(blocks.blockedId, viewerId)),
+      ),
+    );
+  return {
+    byMe: rows.find((row) => row.blockerId === viewerId)?.at ?? null,
+    byOther: rows.find((row) => row.blockerId === otherId)?.at ?? null,
+  };
+}
 
 /**
- * Whether "we met" can be said about an introduction: it actually opened (he
- * said yes), and it is still open or ended as an ordinary goodbye. Not when
- * it never got past the offer (a block or a suspension can close one that
- * was only waiting), and not when a block or a suspension ended it: a person
- * who was blocked or removed must not be able to put "said you met" on the
- * other's screen, or into the count of first meetings.
+ * Whether one of the two may say "we met" about an introduction. It must have
+ * opened (he said yes) and be open, or closed as an ordinary goodbye. A
+ * person who was blocked or removed must not be able to put "said you met"
+ * on the other's screen, so:
+ *
+ *   - Not when a suspension ended it, for either of them. That is the one
+ *     ending with no member's name on it: every ending a member makes is
+ *     signed with their own id, so a closed introduction with no `endedBy`
+ *     was closed by the service.
+ *   - Not when a block ended it, for either of them. That tells neither of
+ *     them anything new: the conversation stopped there and then, and the
+ *     one who was blocked was told it had ended. A block ended it when the
+ *     block already stood at the moment it ended (`blockMember` writes the
+ *     block and the ending with the same moment).
+ *   - When one blocks the other after an ordinary goodbye, only the one who
+ *     made the block is stopped. Nothing else about that goodbye changes for
+ *     the one who was blocked, so taking his button away would be the only
+ *     sign of a block he must never be told about (and, if the person who
+ *     blocked him had asked a question he answered without being told who
+ *     asked, a sign of who she is). So he keeps the button and his word is
+ *     kept, but a word given after the block is never shown to the one who
+ *     made it (`metByOther`). One given before the block stays as it was.
+ *
+ * Everything here is read from what the server wrote, never from what a
+ * member typed: the reason given when closing (`endReason`) is the member's
+ * own words, so a typed "blocked" is never taken for a block.
  */
-export function mayMarkMetOn(introduction: {
-  status: IntroductionStatus;
-  respondedAt: Date | null;
-  endedBy: string | null;
-  endReason: string | null;
-}): boolean {
+export function mayMarkMetOn(
+  introduction: { status: IntroductionStatus; respondedAt: Date | null; endedAt: Date | null; endedBy: string | null },
+  between: BlocksBetween,
+): boolean {
   if (introduction.respondedAt === null) return false;
-  if (introduction.status === "open") return true;
-  // Only the service ends an introduction without either person's name on it: a suspension.
-  return (
-    introduction.status === "closed" && introduction.endedBy !== null && introduction.endReason !== ENDED_BY_A_BLOCK
-  );
+  // A block ends an open conversation in the same step as it is made, so an
+  // open one never has a block beside it; refusing one that did is only a guard.
+  if (introduction.status === "open") return between.byMe === null && between.byOther === null;
+  if (introduction.status !== "closed" || introduction.endedBy === null) return false;
+  const { endedAt } = introduction;
+  const endedIt = (blockedAt: Date | null) => blockedAt !== null && endedAt !== null && blockedAt <= endedAt;
+  if (endedIt(between.byMe) || endedIt(between.byOther)) return false;
+  return between.byMe === null;
 }
 
 /**
@@ -585,9 +650,11 @@ export async function markMet(
   if (!introduction || (introduction.askerId !== userId && introduction.answererId !== userId)) {
     return fail("not_yours", "That conversation is not yours.");
   }
-  // Two people can only have met if they had first talked. The refusal does
-  // not say why, so that it cannot tell anyone that a block ended it.
-  if (!mayMarkMetOn(introduction)) {
+  // Two people can only have met if they had first talked, and a block or a
+  // suspension can stop it, as `mayMarkMetOn` sets out. The refusal does not
+  // say why, so that it cannot tell anyone which it was.
+  const otherId = introduction.askerId === userId ? introduction.answererId : introduction.askerId;
+  if (!mayMarkMetOn(introduction, await blocksBetween(db, userId, otherId))) {
     return fail("not_open", "Saying that you met is not possible for this introduction.");
   }
 
@@ -619,8 +686,11 @@ export async function markMet(
  * job happened to run: the introduction ended then (every reader already
  * treats it so, see lapses.ts), and the lockout runs from then. And the
  * lockout applies only if she could be seen for the whole of his time; if
- * she was paused, hidden or suspended for any of it, he could not have
- * answered, so the introduction ends and costs him nothing.
+ * she went out of view (paused, hidden or suspended) at a moment inside it,
+ * he could not have answered, so the introduction ends and costs him
+ * nothing. That is judged on his time alone (`lapseLocksOut`): her status
+ * now is never read, so what she does after his time cannot change what the
+ * lapse costs him or what he is told.
  *
  * Returns how many introductions lapsed. The demo clock calls this.
  */
@@ -631,11 +701,8 @@ export async function settleLapses(db: Db, now: Date): Promise<number> {
       askerId: introductions.askerId,
       answererId: introductions.answererId,
       createdAt: introductions.createdAt,
-      asker: {
-        status: members.status,
-        hiddenPendingReview: members.hiddenPendingReview,
-        lastOutOfViewAt: members.lastOutOfViewAt,
-      },
+      lastOutOfViewAt: members.lastOutOfViewAt,
+      verification: members.verification,
     })
     .from(introductions)
     .innerJoin(members, eq(members.userId, introductions.askerId))
@@ -645,7 +712,7 @@ export async function settleLapses(db: Db, now: Date): Promise<number> {
 
   let lapsed = 0;
   for (const introduction of overdue) {
-    const locksOut = lapseLocksOut(introduction.asker, introduction.createdAt);
+    const locksOut = await lapseLocksOut(db, introduction);
     const lockedOutUntil = lockoutEndsFor(introduction.createdAt);
     const changed = await db.transaction(async (tx) => {
       const updated = await tx
@@ -679,6 +746,7 @@ export async function settleLapses(db: Db, now: Date): Promise<number> {
       now,
     });
     let cost: string;
+    // Said only when the test that waived the lockout found her out of view inside his time.
     if (!locksOut) {
       cost = "Their profile could not be shown to you for part of that time, so this carries no penalty.";
     } else if (lockedOutUntil > now) {
@@ -707,8 +775,10 @@ export type IntroductionSummary = {
   /** For loading the other person's profile and photo. Null once the reader may no longer see them. */
   otherId: string | null;
   /**
-   * Empty for an answerer once her side is no longer shown, unless he took
+   * Empty for an answerer once the introduction has ended, unless he took
    * part (a yes or a step back); screens then use neutral words instead.
+   * While it is going her first name stays, even when the rest of her side
+   * is not shown because one of them is out of view (`introductionNamesHer`).
    */
   otherFirstName: string;
   questionText: string;
@@ -722,6 +792,7 @@ export type IntroductionSummary = {
   lastMessageAt: Date | null;
   needsMyResponse: boolean;
   metByMe: boolean;
+  /** Whether the other said they met. A word given after the reader blocked them is never shown (see `mayMarkMetOn`). */
   metByOther: boolean;
   /** Whether "We met" may be offered: the rule of `mayMarkMetOn`, which `markMet` applies too. */
   mayMarkMet: boolean;
@@ -762,8 +833,8 @@ async function summarise(
       openingLine: introductions.openingLine,
       createdAt: introductions.createdAt,
       respondedAt: introductions.respondedAt,
+      endedAt: introductions.endedAt,
       endedBy: introductions.endedBy,
-      endReason: introductions.endReason,
       metAskerAt: introductions.metAskerAt,
       metAnswererAt: introductions.metAnswererAt,
       questionText: questions.text,
@@ -784,6 +855,19 @@ async function summarise(
     .from(users)
     .where(inArray(users.id, [...new Set(rows.map(otherIdOf))]));
   const nameOf = new Map(names.map((row) => [row.id, firstNameOf(row.displayName)]));
+
+  // When this member blocked, or was blocked by, each person they were
+  // introduced to: "we met" depends on it (`mayMarkMetOn`).
+  const blockRows = await db
+    .select({ blockerId: blocks.blockerId, blockedId: blocks.blockedId, at: blocks.at })
+    .from(blocks)
+    .where(or(eq(blocks.blockerId, userId), eq(blocks.blockedId, userId)));
+  const blockedByMe = new Map<string, Date>();
+  const blockedMe = new Map<string, Date>();
+  for (const block of blockRows) {
+    if (block.blockerId === userId) blockedByMe.set(block.blockedId, block.at);
+    else blockedMe.set(block.blockerId, block.at);
+  }
 
   // Only who wrote and when: the list never needs the words themselves.
   const sent = await db
@@ -816,17 +900,21 @@ async function summarise(
       herSideShown = live
         ? (await profileAccess(db, userId, otherId, now)) !== "none"
         : row.status === "closed" && row.respondedAt !== null;
-      // Her first name too, unless he took part: said yes or stepped back.
-      // An introduction she withdrew, or that lapsed, before he did either
-      // stays in neutral words, so his list does not keep a name for the
-      // stub of a question he answered.
-      nameShown = herSideShown || row.respondedAt !== null;
+      // Her first name while the introduction is going, even while one of
+      // them is out of view, and after it if he took part (said yes or
+      // stepped back). It is the very test a block or a report through his
+      // answer acts on (`introductionNamesHer`), so neither can reach someone
+      // this list never named. An introduction she withdrew, or that lapsed,
+      // before he did either stays in neutral words, so his list does not
+      // keep a name for the stub of a question he answered.
+      nameShown = introductionNamesHer(row, now);
     }
 
     const thread = herSideShown ? sent.filter((message) => message.introductionId === row.id) : [];
     const respondBy = respondByFor(row.createdAt);
     const iMet = myRole === "asker" ? row.metAskerAt : row.metAnswererAt;
     const otherMet = myRole === "asker" ? row.metAnswererAt : row.metAskerAt;
+    const between = { byMe: blockedByMe.get(otherId) ?? null, byOther: blockedMe.get(otherId) ?? null };
 
     let needsMyResponse = false;
     if (herSideShown && row.status === "offered") needsMyResponse = myRole === "answerer" && now <= respondBy;
@@ -847,8 +935,9 @@ async function summarise(
       lastMessageAt: thread.length > 0 ? thread[thread.length - 1].createdAt : null,
       needsMyResponse,
       metByMe: iMet !== null,
-      metByOther: herSideShown && otherMet !== null,
-      mayMarkMet: mayMarkMetOn(row),
+      // A word given once this member had blocked the other never reaches them (see `mayMarkMetOn`).
+      metByOther: herSideShown && otherMet !== null && (between.byMe === null || otherMet < between.byMe),
+      mayMarkMet: mayMarkMetOn(row, between),
     });
   }
   return summaries;

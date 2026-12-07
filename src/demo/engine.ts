@@ -752,6 +752,9 @@ async function namedAskersAct(db: Db, cast: Cast, now: Date): Promise<void> {
         inArray(questions.askerId, askerIds),
         eq(answers.decision, "keep"),
         isNull(introductions.id),
+        // Not one its writer has since taken back: nothing more can be done
+        // with it, so trying again on every run would only be refused again.
+        isNull(answers.slotReturnedAt),
         isRealMember(writer.id, writer.isDemo, cast),
       ),
     )

@@ -25,6 +25,7 @@ describe("what happened to his answers in each period", () => {
     written(3, "introduced"),
     written(SHORTER + 1, "not_read_in_time"),
     written(SHORTER + 2, "read"),
+    written(SHORTER + 3, "taken_back"),
     written(LONGER + 1, "read"),
   ];
   const summaries = periodSummaries({ mine: { week: period(1), month: period(2) } }, answers, NOW);
@@ -34,16 +35,32 @@ describe("what happened to his answers in each period", () => {
   });
 
   it("counts an answer that led to an introduction as read", () => {
-    expect(summaries[0]).toEqual({ days: SHORTER, written: 3, read: 2, notReadInTime: 0, waiting: 1, introductions: 1 });
+    expect(summaries[0]).toEqual({
+      days: SHORTER,
+      written: 3,
+      read: 2,
+      notReadInTime: 0,
+      waiting: 1,
+      takenBack: 0,
+      introductions: 1,
+    });
   });
 
   it("counts every answer written inside the longer period, and none from before it", () => {
-    expect(summaries[1]).toEqual({ days: LONGER, written: 5, read: 3, notReadInTime: 1, waiting: 1, introductions: 2 });
+    expect(summaries[1]).toEqual({
+      days: LONGER,
+      written: 6,
+      read: 3,
+      notReadInTime: 1,
+      waiting: 1,
+      takenBack: 1,
+      introductions: 2,
+    });
   });
 
-  it("always splits what he wrote into read, not read in time and waiting", () => {
+  it("always splits what he wrote into read, not read in time, waiting and taken back", () => {
     for (const summary of summaries) {
-      expect(summary.read + summary.notReadInTime + summary.waiting).toBe(summary.written);
+      expect(summary.read + summary.notReadInTime + summary.waiting + summary.takenBack).toBe(summary.written);
     }
   });
 

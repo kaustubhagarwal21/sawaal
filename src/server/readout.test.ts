@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
-import type { AnswerTag } from "@/config/options";
+import { ANSWER_TAGS, type AnswerTag } from "@/config/options";
 import { TAG_SUPPRESSION_MIN } from "@/config/rules";
 import type { Db } from "@/db";
 import { answers, members, profileViews } from "@/db/schema";
@@ -9,8 +9,10 @@ import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { decideAnswer, passTheRest, tagAnswer } from "./answers";
 import { periodStats } from "./board";
-import { TAG_LOOKBACK_DAYS, getReadout } from "./readout";
+import { introduce } from "./introductions";
+import { TAG_LOOKBACK_DAYS, getReadout, wholeTagBlocks, type TaggedAnswer } from "./readout";
 
 const hoursAgo = (hours: number) => addHours(NOW, -hours);
 const daysAgo = (days: number) => addDays(NOW, -days);
@@ -354,4 +356,309 @@ describe("tags arrive a whole block of readers at a time", () => {
     // Three days on, the oldest answer of the first block is past the lookback: the whole block goes.
     expect((await getReadout(db, rohit.id, addDays(NOW, 3)))?.tags).toEqual([{ tag: "funny", count: TAG_SUPPRESSION_MIN }]);
   });
+});
+
+/** One answer of Rohit's to a new reader's question, written `writtenAt` and not yet decided on. */
+async function answeredFor(db: Db, rohitId: string, writtenAt: Date) {
+  const reader = await makeAsker(db);
+  const question = await makeQuestion(db, reader.id, { openedAt: writtenAt });
+  const answer = await makeAnswer(db, question.id, rohitId, { createdAt: writtenAt });
+  return { readerId: reader.id, answerId: answer.id };
+}
+
+async function shownTags(db: Db, rohitId: string, at: Date = NOW) {
+  return (await getReadout(db, rohitId, at))?.tags ?? null;
+}
+
+describe("tags count once the reader has decided, in the order readers decided", () => {
+  it("holds a reader's tags while she has not decided on the answer, and counts them once she has", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const read: { readerId: string; answerId: string }[] = [];
+    for (let index = 0; index < TAG_SUPPRESSION_MIN; index += 1) {
+      const one = await answeredFor(db, rohit.id, daysAgo(5));
+      expect(await tagAnswer(db, one.readerId, one.answerId, "specific", daysAgo(4))).toMatchObject({ ok: true });
+      read.push(one);
+    }
+    // Enough readers have tagged, but none has decided: nothing is counted yet.
+    expect(await shownTags(db, rohit.id)).toBeNull();
+
+    for (const [index, one] of read.entries()) {
+      expect(await decideAnswer(db, one.readerId, one.answerId, { decision: "keep" }, addHours(daysAgo(3), index))).toEqual({
+        ok: true,
+      });
+    }
+    expect(await shownTags(db, rohit.id)).toEqual([{ tag: "specific", count: TAG_SUPPRESSION_MIN }]);
+  });
+
+  it("puts a late decision on an answer he wrote earlier into the unfinished block, and moves nothing already shown", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    // An unfinished block: readers who decided long ago, two short of a whole block.
+    for (let index = 0; index < TAG_SUPPRESSION_MIN - 2; index += 1) {
+      await taggedBy(db, rohit.id, ["specific"], daysAgo(20 - index));
+    }
+    // He writes to a reader who will take her time, then to two who read him quickly.
+    const slow = await answeredFor(db, rohit.id, daysAgo(6));
+    const quick = [await answeredFor(db, rohit.id, daysAgo(5)), await answeredFor(db, rohit.id, daysAgo(4))];
+    for (const [index, one] of quick.entries()) {
+      await decideAnswer(db, one.readerId, one.answerId, { decision: "keep", tags: ["funny"] }, daysAgo(3 - index));
+    }
+    const shown = await shownTags(db, rohit.id);
+    expect(shown).toEqual([
+      { tag: "specific", count: TAG_SUPPRESSION_MIN - 2 },
+      { tag: "funny", count: 2 },
+    ]);
+
+    // The slow reader keeps his older answer with a tag, and he is told it was read. Nothing he is shown moves.
+    expect(await decideAnswer(db, slow.readerId, slow.answerId, { decision: "keep", tags: ["too_long"] }, daysAgo(1))).toEqual({
+      ok: true,
+    });
+    expect(await shownTags(db, rohit.id)).toEqual(shown);
+  });
+
+  it("keeps an answer in its block when she introduces herself after keeping it", async () => {
+    const db = await createTestDb();
+    const rohit = await makeAnswerer(db);
+    const read: { readerId: string; answerId: string }[] = [];
+    for (let index = 0; index < TAG_SUPPRESSION_MIN + 1; index += 1) {
+      const one = await answeredFor(db, rohit.id, daysAgo(10));
+      const tags: AnswerTag[] = index === 1 ? ["funny"] : index === TAG_SUPPRESSION_MIN ? ["generic"] : ["specific"];
+      await decideAnswer(db, one.readerId, one.answerId, { decision: "keep", tags }, hoursAgo(100 - index));
+      read.push(one);
+    }
+    const shown = await shownTags(db, rohit.id);
+    expect(shown).toEqual([
+      { tag: "specific", count: TAG_SUPPRESSION_MIN - 1 },
+      { tag: "funny", count: 1 },
+    ]);
+
+    // The second reader, whose keep is in the shown block, introduces herself days later.
+    expect(await introduce(db, read[1].readerId, read[1].answerId, "Your answer made me laugh.", hoursAgo(2))).toMatchObject({
+      ok: true,
+    });
+    expect(await shownTags(db, rohit.id)).toEqual(shown);
+  });
+});
+
+describe("a block, once shown, never changes", () => {
+  /** The same run every time: a small generator of numbers between 0 and 1 from a seed. */
+  function randomFrom(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let value = state;
+      value = Math.imul(value ^ (value >>> 15), value | 1);
+      value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+      return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /** Cuts decided answers into whole blocks in the order of their first decision, written here afresh rather than borrowed. */
+  function modelBlocks(tagged: readonly TaggedAnswer[]): string[][] {
+    const inOrder = [...tagged].sort(
+      (a, b) => a.decidedAt.getTime() - b.decidedAt.getTime() || (a.answerId < b.answerId ? -1 : 1),
+    );
+    const blocks: string[][] = [];
+    let filling: TaggedAnswer[] = [];
+    for (const answer of inOrder) {
+      filling.push(answer);
+      if (new Set(filling.map((one) => one.askerId)).size >= TAG_SUPPRESSION_MIN) {
+        blocks.push(filling.map((one) => `${one.answerId}:${one.tags.join("+")}`));
+        filling = [];
+      }
+    }
+    return blocks;
+  }
+
+  it("holds for appended decisions, whatever the readers and their tags (the cutting alone)", () => {
+    for (let seed = 1; seed <= 200; seed += 1) {
+      const random = randomFrom(seed);
+      const decided: TaggedAnswer[] = [];
+      let before: TaggedAnswer[][] = [];
+      for (let step = 0; step < 30; step += 1) {
+        decided.push({
+          answerId: `answer-${String(step).padStart(2, "0")}`,
+          askerId: `reader-${Math.floor(random() * 8)}`,
+          decidedAt: addHours(NOW, step),
+          tags: [ANSWER_TAGS[Math.floor(random() * ANSWER_TAGS.length)]],
+        });
+        const after = wholeTagBlocks(decided);
+        expect(after.slice(0, before.length)).toEqual(before);
+        expect(after.length - before.length).toBeLessThanOrEqual(1);
+        before = after;
+      }
+    }
+  });
+
+  type Kind = "tag" | "keep" | "pass" | "keep_with_tags" | "pass_with_tags" | "introduce" | "pass_the_rest";
+  const KINDS: readonly (readonly [Kind, number])[] = [
+    ["tag", 40],
+    ["keep", 8],
+    ["pass", 8],
+    ["keep_with_tags", 14],
+    ["pass_with_tags", 12],
+    ["introduce", 9],
+    ["pass_the_rest", 9],
+  ];
+
+  function weightedKind(roll: number): Kind {
+    const total = KINDS.reduce((sum, [, weight]) => sum + weight, 0);
+    let left = roll * total;
+    for (const [kind, weight] of KINDS) {
+      if (left < weight) return kind;
+      left -= weight;
+    }
+    return "tag";
+  }
+
+  type Modelled = {
+    answerId: string;
+    questionId: string;
+    readerId: string;
+    decision: "keep" | "pass" | "introduce" | null;
+    /** Her first decision, which is what places the answer among the blocks. */
+    decidedAt: Date | null;
+    tags: AnswerTag[];
+  };
+
+  function totalsOf(tags: readonly { tag: AnswerTag; count: number }[] | null): Record<AnswerTag, number> {
+    const totals = Object.fromEntries(ANSWER_TAGS.map((tag) => [tag, 0])) as Record<AnswerTag, number>;
+    for (const entry of tags ?? []) totals[entry.tag] = entry.count;
+    return totals;
+  }
+
+  function modelTotals(model: readonly Modelled[]): { blocks: string[][]; totals: Record<AnswerTag, number> } {
+    const tagged: TaggedAnswer[] = [];
+    for (const answer of model) {
+      if (answer.decision === null || answer.decidedAt === null || answer.tags.length === 0) continue;
+      tagged.push({ answerId: answer.answerId, askerId: answer.readerId, decidedAt: answer.decidedAt, tags: answer.tags });
+    }
+    const blocks = modelBlocks(tagged);
+    const counted = new Set(blocks.flat().map((entry) => entry.split(":")[0]));
+    const totals = totalsOf(null);
+    for (const answer of model) {
+      if (!counted.has(answer.answerId)) continue;
+      for (const tag of answer.tags) totals[tag] += 1;
+    }
+    return { blocks, totals };
+  }
+
+  function sameTags(a: readonly AnswerTag[], b: readonly AnswerTag[]): boolean {
+    return a.length === b.length && a.every((tag) => b.includes(tag));
+  }
+
+  type Expected = { allowed: boolean; decides: Modelled["decision"]; tags: AnswerTag[] | null };
+
+  /** What the rules allow for one act, worked out from the model before the server is asked. */
+  function expectedOf(kind: Kind, answer: Modelled, tag: AnswerTag, someTags: AnswerTag[]): Expected {
+    const open = answer.decision === null || answer.decision === "keep";
+    switch (kind) {
+      case "tag": {
+        if (answer.decision !== null) return { allowed: false, decides: null, tags: null };
+        const toggled = answer.tags.includes(tag) ? answer.tags.filter((one) => one !== tag) : [...answer.tags, tag];
+        return { allowed: true, decides: null, tags: toggled };
+      }
+      case "keep":
+      case "pass":
+        return { allowed: open, decides: open ? kind : null, tags: null };
+      case "keep_with_tags":
+      case "pass_with_tags": {
+        // Tags go with her first decision only; a later one may repeat them but not change them.
+        const clash = answer.decision !== null && !sameTags(someTags, answer.tags);
+        const allowed = open && !clash;
+        return {
+          allowed,
+          decides: allowed ? (kind === "keep_with_tags" ? "keep" : "pass") : null,
+          tags: allowed && answer.decision === null ? someTags : null,
+        };
+      }
+      case "introduce":
+        return { allowed: open, decides: open ? "introduce" : null, tags: null };
+      case "pass_the_rest":
+        return { allowed: true, decides: answer.decision === null ? "pass" : null, tags: null };
+    }
+  }
+
+  async function perform(db: Db, kind: Kind, answer: Modelled, tag: AnswerTag, someTags: AnswerTag[], at: Date) {
+    switch (kind) {
+      case "tag":
+        return tagAnswer(db, answer.readerId, answer.answerId, tag, at);
+      case "keep":
+      case "pass":
+        return decideAnswer(db, answer.readerId, answer.answerId, { decision: kind }, at);
+      case "keep_with_tags":
+        return decideAnswer(db, answer.readerId, answer.answerId, { decision: "keep", tags: someTags }, at);
+      case "pass_with_tags":
+        return decideAnswer(db, answer.readerId, answer.answerId, { decision: "pass", tags: someTags }, at);
+      case "introduce":
+        return introduce(db, answer.readerId, answer.answerId, "I liked your answer.", at);
+      case "pass_the_rest":
+        return passTheRest(db, answer.readerId, answer.questionId, at);
+    }
+  }
+
+  it.each([11, 23, 47])(
+    "holds over a random run of tagging and deciding by several readers through the real rules (seed %i)",
+    async (seed) => {
+      const random = randomFrom(seed);
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
+      const db = await createTestDb();
+      const rohit = await makeAnswerer(db);
+
+      // Twenty-two readers, two of whom ask twice, so that a reader can turn up twice in one block.
+      const readers: { id: string }[] = [];
+      for (let index = 0; index < 22; index += 1) readers.push(await makeAsker(db));
+      const model: Modelled[] = [];
+      for (const reader of [...readers, readers[0], readers[1]]) {
+        const question = await makeQuestion(db, reader.id, { openedAt: NOW });
+        const answer = await makeAnswer(db, question.id, rohit.id, { createdAt: NOW });
+        model.push({ answerId: answer.id, questionId: question.id, readerId: reader.id, decision: null, decidedAt: null, tags: [] });
+      }
+
+      let previous = modelTotals(model);
+      let previousShown = totalsOf(await shownTags(db, rohit.id, NOW));
+      expect(previousShown).toEqual(previous.totals);
+
+      for (let step = 1; step <= 110; step += 1) {
+        const at = addHours(NOW, step / 4);
+        const answer = pick(model);
+        const kind = weightedKind(random());
+        const tag = pick(ANSWER_TAGS);
+        const someTags = ANSWER_TAGS.filter(() => random() < 0.35);
+        const wasUndecided = answer.decision === null;
+
+        const expected = expectedOf(kind, answer, tag, someTags);
+        const result = await perform(db, kind, answer, tag, someTags, at);
+        expect({ step, kind, ok: result.ok }).toEqual({ step, kind, ok: expected.allowed });
+
+        const newTags = expected.tags;
+        if (newTags !== null) answer.tags = ANSWER_TAGS.filter((one) => newTags.includes(one));
+        if (expected.decides !== null) {
+          answer.decision = expected.decides;
+          answer.decidedAt ??= at;
+        }
+
+        const current = modelTotals(model);
+        const shown = totalsOf(await shownTags(db, rohit.id, at));
+        // What he is shown is the totals of the whole blocks, and nothing else.
+        expect({ step, shown }).toEqual({ step, shown: current.totals });
+        // Every block shown before is still there, word for word, and at most one new one has joined.
+        expect(current.blocks.slice(0, previous.blocks.length)).toEqual(previous.blocks);
+        expect(current.blocks.length - previous.blocks.length).toBeLessThanOrEqual(1);
+        // Seen from his side alone: no count ever goes down, and the counts move only when a
+        // reader's first decision completes a block.
+        for (const one of ANSWER_TAGS) expect(shown[one]).toBeGreaterThanOrEqual(previousShown[one]);
+        if (JSON.stringify(shown) !== JSON.stringify(previousShown)) {
+          expect({ step, firstDecision: wasUndecided && expected.decides !== null }).toEqual({ step, firstDecision: true });
+          expect(current.blocks.length).toBe(previous.blocks.length + 1);
+        }
+        previous = current;
+        previousShown = shown;
+      }
+      // The run completed blocks, so the checks above were tested against something.
+      expect(previous.blocks.length).toBeGreaterThanOrEqual(2);
+    },
+    90_000,
+  );
 });

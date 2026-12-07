@@ -63,6 +63,12 @@ describe("the one state an answer is shown in", () => {
     expect(answerStatus(answer({ state: "not_read_in_time" }), NOW)).toEqual({ kind: "not_read_in_time" });
   });
 
+  it("shows an answer he took back as taken back, with no box for a follow-up that no longer waits for him", () => {
+    expect(answerStatus(answer({ state: "taken_back" }), NOW)).toEqual({ kind: "taken_back" });
+    const asked = addHours(NOW, -10);
+    expect(answerStatus(answer({ state: "taken_back", followup: followup(asked) }), NOW)).toEqual({ kind: "taken_back" });
+  });
+
   it("shows a follow-up waiting for his reply instead of read, with the time it is due", () => {
     const asked = addHours(NOW, -10);
     const status = answerStatus(answer({ state: "read", followup: followup(asked) }), NOW);
@@ -167,6 +173,11 @@ describe("when this week's oldest answer stops counting", () => {
   it("is null when no answer counts", () => {
     expect(oldestCountedAnswerStopsCounting([answer({ createdAt: addDays(NOW, -WEEK_DAYS - 1) })], NOW)).toBeNull();
     expect(oldestCountedAnswerStopsCounting([], NOW)).toBeNull();
+  });
+
+  it("keeps counting an answer he took back, as the server does", () => {
+    const answers = [answer({ createdAt: addDays(NOW, -4), state: "taken_back" }), answer({ createdAt: addDays(NOW, -1) })];
+    expect(oldestCountedAnswerStopsCounting(answers, NOW)).toEqual(addDays(NOW, -4 + WEEK_DAYS));
   });
 });
 

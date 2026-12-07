@@ -3,10 +3,13 @@ import { describe, expect, it } from "vitest";
 
 import { KEEP_DAYS, UNREAD_RETURN_DAYS } from "@/config/rules";
 import { answers, blocks, introductions, members } from "@/db/schema";
-import { addDays } from "@/lib/time";
+import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { inBothWorlds, whatImranSees, type World } from "../../test/two-worlds";
+import { pauseMembership } from "./members";
+import { blockByAnswer, blockMember } from "./safety";
 import { canViewProfile, profileAccess, recordProfileView, whoCanSeeMe } from "./visibility";
 
 /** Ananya asks, Rohit answers. Most tests start here. */
@@ -68,10 +71,27 @@ describe("answering a question", () => {
 
   it("ends her view when the answer times out unread", async () => {
     const { db, ananya, rohit, answer } = await askedAndAnswered();
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+    await db
+      .update(answers)
+      .set({ createdAt: addDays(NOW, -UNREAD_RETURN_DAYS), slotReturnedAt: NOW })
+      .where(eq(answers.id, answer.id));
 
     expect(await profileAccess(db, ananya.id, rohit.id, NOW)).toBe("none");
   });
+
+  it.each(["keep", "pass"] as const)(
+    "ends her view at once when he takes the answer back, even after a %s that would still have lasted",
+    async (decision) => {
+      const { db, ananya, rohit, answer } = await askedAndAnswered();
+      await db.update(answers).set({ decision, decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
+      const takenBack = addDays(NOW, 1);
+      expect(await profileAccess(db, ananya.id, rohit.id, takenBack)).toBe("full");
+
+      await db.update(answers).set({ slotReturnedAt: takenBack }).where(eq(answers.id, answer.id));
+      expect(await profileAccess(db, ananya.id, rohit.id, takenBack)).toBe("none");
+      expect(await whoCanSeeMe(db, rohit.id, takenBack)).toEqual([]);
+    },
+  );
 });
 
 describe("introducing yourself", () => {
@@ -269,6 +289,43 @@ describe("the Seen-by list", () => {
 
     expect(await whoCanSeeMe(db, ananya.id, NOW)).toEqual([]);
     expect(await whoCanSeeMe(db, rohit.id, NOW)).toEqual([]);
+  });
+});
+
+/**
+ * Imran knows Meera by name through an introduction on her first question,
+ * and also answered a second question whose asker he has not been told: Meera
+ * in one world, Priya in the other (test/two-worlds.ts). Whatever happens
+ * between him and Meera, by his act or by hers, the line for the second
+ * question must not change only in the world where that question is hers.
+ */
+describe("a Seen-by line that does not name its viewer, beside someone he knows by name", () => {
+  const LATER = addHours(NOW, 1);
+
+  const BETWEEN_THEM: [string, (world: World) => Promise<unknown>][] = [
+    // The menu on their conversation names his answer to her first question.
+    ["he blocks Meera from their conversation", (world) => blockByAnswer(world.db, world.imran.id, world.answer1.id, LATER)],
+    ["Meera blocks him", (world) => blockMember(world.db, world.meera.id, world.imran.id, LATER)],
+    ["Meera pauses her profile", (world) => pauseMembership(world.db, world.meera.id, LATER)],
+    [
+      "Meera is hidden while a report about her is reviewed",
+      (world) =>
+        world.db
+          .update(members)
+          .set({ hiddenPendingReview: true, lastOutOfViewAt: LATER })
+          .where(eq(members.userId, world.meera.id)),
+    ],
+  ];
+
+  it.each(BETWEEN_THEM)("stays, in both worlds alike, when %s", async (_, act) => {
+    const [hers, strangers] = await inBothWorlds({}, async (world) => {
+      await act(world);
+      return whatImranSees(world, addHours(LATER, 1));
+    });
+
+    expect(hers).toEqual(strangers);
+    // Meera's own line has gone; the line for the second question is still there, naming nobody.
+    expect(hers.seenBy).toEqual([expect.objectContaining({ answerId: "answer2", viewerId: null, viewerName: null })]);
   });
 });
 

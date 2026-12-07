@@ -205,7 +205,15 @@ describe("writing an answer", () => {
     const refused = await submitAnswer(db, rohit.id, oneMore.id, { text: A_GOOD_ANSWER, pasted: false }, NOW);
     expect(refused).toMatchObject({ ok: false, error: "no_allowance" });
 
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, written[0]));
+    // Taking an answer back gives no slot back: the writer stopped showing his profile through it.
+    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, written[1]));
+    expect(await submitAnswer(db, rohit.id, oneMore.id, { text: A_GOOD_ANSWER, pasted: false }, NOW)).toMatchObject({
+      ok: false,
+      error: "no_allowance",
+    });
+
+    // Marked as the job marks an answer nobody read in time: at the end of its days.
+    await db.update(answers).set({ slotReturnedAt: addDays(NOW, UNREAD_RETURN_DAYS) }).where(eq(answers.id, written[0]));
     expect((await submitAnswer(db, rohit.id, oneMore.id, { text: A_GOOD_ANSWER, pasted: false }, NOW)).ok).toBe(true);
   });
 
@@ -325,11 +333,13 @@ describe("deciding on an answer", () => {
   it("does not restart the keeping period when she keeps the same answer again", async () => {
     const { db, ananya, answer } = await kept();
 
-    await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["thoughtful"] }, addDays(NOW, KEEP_DAYS - 1));
+    expect(await decideAnswer(db, ananya.id, answer.id, { decision: "keep" }, addDays(NOW, KEEP_DAYS - 1))).toEqual({
+      ok: true,
+    });
 
     const saved = await findAnswer(db, answer.id);
     expect(saved.decidedAt?.getTime()).toBe(NOW.getTime());
-    expect(saved.tags).toEqual(["thoughtful"]);
+    expect(saved.tags).toEqual([]);
   });
 
   it("leaves the tags alone when a decision arrives without any", async () => {
@@ -386,7 +396,10 @@ describe("deciding on an answer", () => {
 
   it("timed_out: the slot has already gone back to its writer", async () => {
     const { db, ananya, answer } = await askedAndAnswered();
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+    await db
+      .update(answers)
+      .set({ createdAt: addDays(NOW, -UNREAD_RETURN_DAYS), slotReturnedAt: NOW })
+      .where(eq(answers.id, answer.id));
 
     expect(await decideAnswer(db, ananya.id, answer.id, { decision: "keep" }, NOW)).toMatchObject({
       ok: false,
@@ -431,16 +444,80 @@ describe("tagging an answer", () => {
     expect(await noticesTo(db, rohit.id)).toHaveLength(0);
   });
 
-  it("turns a tag off when it is tapped again, and leaves the others and her decision alone", async () => {
+  it("turns a tag off when it is tapped again, and leaves the others alone", async () => {
     const { db, ananya, answer } = await askedAndAnswered();
-    await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["specific", "funny"] }, NOW);
+    await tagAnswer(db, ananya.id, answer.id, "specific", NOW);
+    await tagAnswer(db, ananya.id, answer.id, "funny", NOW);
 
     expect(await tagAnswer(db, ananya.id, answer.id, "specific", addDays(NOW, 1))).toEqual({ ok: true, tags: ["funny"] });
 
     const after = await findAnswer(db, answer.id);
     expect(after.tags).toEqual(["funny"]);
-    expect(after.decision).toBe("keep");
-    expect(after.decidedAt?.getTime()).toBe(NOW.getTime());
+    expect(after.decision).toBeNull();
+  });
+
+  it("tags_fixed: once she has kept, passed or introduced herself, a tap changes nothing and says why", async () => {
+    const { db, ananya, question, answer } = await askedAndAnswered();
+    const imran = await makeAnswerer(db, { name: "Imran" });
+    const sameer = await makeAnswerer(db, { name: "Sameer" });
+    const passed = await makeAnswer(db, question.id, imran.id);
+    const introduced = await makeAnswer(db, question.id, sameer.id, {
+      decision: "introduce",
+      decidedAt: NOW,
+      readAt: NOW,
+      tags: ["thoughtful"],
+    });
+    await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["specific", "funny"] }, NOW);
+    await decideAnswer(db, ananya.id, passed.id, { decision: "pass" }, NOW);
+
+    for (const [answerId, tags] of [
+      [answer.id, ["specific", "funny"]],
+      [passed.id, []],
+      [introduced.id, ["thoughtful"]],
+    ] as const) {
+      const refused = await tagAnswer(db, ananya.id, answerId, "specific", addDays(NOW, 1));
+      expect(refused).toEqual({
+        ok: false,
+        error: "tags_fixed",
+        message: "Your tags on this answer were fixed when you decided on it, so they can no longer change.",
+      });
+      expect((await findAnswer(db, answerId)).tags).toEqual(tags);
+    }
+    expect(await eventsOfType(db, "answer_tagged")).toHaveLength(0);
+  });
+
+  it("holds the tags she gave before deciding, and fixes them when she decides", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await tagAnswer(db, ananya.id, answer.id, "too_long", NOW);
+
+    await decideAnswer(db, ananya.id, answer.id, { decision: "keep" }, addHours(NOW, 1));
+
+    expect((await findAnswer(db, answer.id)).tags).toEqual(["too_long"]);
+    expect(await tagAnswer(db, ananya.id, answer.id, "too_long", addHours(NOW, 2))).toMatchObject({
+      ok: false,
+      error: "tags_fixed",
+    });
+    expect((await findAnswer(db, answer.id)).tags).toEqual(["too_long"]);
+  });
+
+  it("tags_fixed: tags go with her first decision; a later decision may repeat them but not change them", async () => {
+    const { db, ananya, answer } = await askedAndAnswered();
+    await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: ["specific"] }, NOW);
+
+    expect(await decideAnswer(db, ananya.id, answer.id, { decision: "pass", tags: ["funny"] }, addDays(NOW, 1))).toMatchObject({
+      ok: false,
+      error: "tags_fixed",
+    });
+    expect(await decideAnswer(db, ananya.id, answer.id, { decision: "keep", tags: [] }, addDays(NOW, 1))).toMatchObject({
+      ok: false,
+      error: "tags_fixed",
+    });
+    expect(await findAnswer(db, answer.id)).toMatchObject({ decision: "keep", tags: ["specific"] });
+
+    expect(await decideAnswer(db, ananya.id, answer.id, { decision: "pass", tags: ["specific"] }, addDays(NOW, 1))).toEqual({
+      ok: true,
+    });
+    expect(await findAnswer(db, answer.id)).toMatchObject({ decision: "pass", tags: ["specific"] });
   });
 
   it("keeps both of two taps sent together, each against the tags as stored", async () => {
@@ -479,7 +556,10 @@ describe("pass the rest", () => {
       decidedAt: NOW,
       readAt: NOW,
     });
-    const timedOut = await makeAnswer(db, question.id, dev.id, { slotReturnedAt: NOW });
+    const timedOut = await makeAnswer(db, question.id, dev.id, {
+      createdAt: addDays(NOW, -UNREAD_RETURN_DAYS),
+      slotReturnedAt: NOW,
+    });
     const later = addHours(NOW, 2);
 
     expect(await passTheRest(db, ananya.id, question.id, later)).toEqual({ ok: true, passed: 2 });
@@ -718,7 +798,7 @@ describe("replying to a follow-up", () => {
 });
 
 describe("his own answers", () => {
-  it("are newest first, each in one of four states", async () => {
+  it("are newest first, each in one of its states", async () => {
     const db = await createTestDb();
     const ananya = await makeAsker(db, { name: "Ananya" });
     const rohit = await makeAnswerer(db, { name: "Rohit" });
@@ -742,6 +822,14 @@ describe("his own answers", () => {
       readAt: NOW,
     });
     const introduction = await makeIntroduction(db, introduced, ananya.id, { status: "open" });
+    // He took this one back, after she had kept it.
+    const takenBack = await makeAnswer(db, (await ask()).id, rohit.id, {
+      createdAt: addDays(NOW, -10),
+      decision: "keep",
+      decidedAt: addDays(NOW, -9),
+      readAt: addDays(NOW, -9),
+      slotReturnedAt: NOW,
+    });
 
     const list = await myAnswers(db, rohit.id, NOW);
 
@@ -750,6 +838,7 @@ describe("his own answers", () => {
       [read.id, "read", null],
       [notReadInTime.id, "not_read_in_time", null],
       [introduced.id, "introduced", introduction.id],
+      [takenBack.id, "taken_back", null],
     ]);
     expect(list[0]).toStrictEqual({
       answerId: waiting.id,

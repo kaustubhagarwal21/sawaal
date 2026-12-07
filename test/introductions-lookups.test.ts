@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import * as lookups from "@/app/(app)/introductions/lookups";
+import { introductions } from "@/db/schema";
 import { getProfileFor } from "@/server/profiles";
 import { blockByAnswer } from "@/server/safety";
 
@@ -31,8 +33,33 @@ describe("reads the introduction screens make for themselves", () => {
     expect(await myAnswerInIntroduction(db, stranger.id, introduction.id)).toBeNull();
 
     // Through which answer the asker last introduced themselves to me.
-    expect(await myAnswerIntroducedBy(db, answerer.id, asker.id)).toBe(newer.id);
-    expect(await myAnswerIntroducedBy(db, stranger.id, asker.id)).toBeNull();
+    expect(await myAnswerIntroducedBy(db, answerer.id, asker.id, NOW)).toBe(newer.id);
+    expect(await myAnswerIntroducedBy(db, stranger.id, asker.id, NOW)).toBeNull();
+  });
+
+  it("name only an answer whose introduction still names the asker to me: going, or replied to", async () => {
+    const db = await createTestDb();
+    const asker = await makeAsker(db);
+    const answerer = await makeAnswerer(db);
+    const first = await makeQuestion(db, asker.id);
+    const second = await makeQuestion(db, asker.id, { text: "Walk me through your last Sunday." });
+    const older = await makeAnswer(db, first.id, answerer.id);
+    const newer = await makeAnswer(db, second.id, answerer.id);
+    // The older one is a conversation after his yes; the newer one she withdrew before he replied.
+    await makeIntroduction(db, older, asker.id, { status: "open", respondedAt: NOW });
+    const withdrawn = await makeIntroduction(db, newer, asker.id, {
+      status: "withdrawn",
+      createdAt: new Date(NOW.getTime() + 60_000),
+      endedAt: new Date(NOW.getTime() + 120_000),
+      endedBy: asker.id,
+    });
+    const later = new Date(NOW.getTime() + 180_000);
+
+    // The withdrawn one names nobody on his screens, so the menu does not name its answer either.
+    expect(await myAnswerIntroducedBy(db, answerer.id, asker.id, later)).toBe(older.id);
+    // Had he replied before she withdrew, it would still name her, and it is the latest.
+    await db.update(introductions).set({ respondedAt: NOW }).where(eq(introductions.id, withdrawn.id));
+    expect(await myAnswerIntroducedBy(db, answerer.id, asker.id, later)).toBe(newer.id);
   });
 
   it("offer no way to ask whether someone was blocked", () => {
@@ -41,7 +68,7 @@ describe("reads the introduction screens make for themselves", () => {
 });
 
 describe("a profile the member may not see", () => {
-  it("looks the same to the server whether he blocked her through his answer or never met her", async () => {
+  it("looks the same to the server whether he took his answer to her question back or never met her", async () => {
     const db = await createTestDb();
     const asker = await makeAsker(db, { name: "Ananya" });
     const stranger = await makeAsker(db, { name: "Meera" });

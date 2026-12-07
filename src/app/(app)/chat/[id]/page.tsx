@@ -12,17 +12,13 @@ import { Simulated } from "@/components/ui/Marks";
 import { PageTitle, Sheet, Written } from "@/components/ui/Paper";
 import { SheetSkeleton } from "@/components/ui/Skeleton";
 import { SubmitButton } from "@/components/ui/SubmitButton";
-import {
-  END_REASON_MAX_CHARS,
-  NO_RESPONSE_LOCKOUT_DAYS,
-  REFUND_IF_WITHDRAWN_HOURS,
-  RESPONSE_WINDOW_HOURS,
-} from "@/config/rules";
+import { END_REASON_MAX_CHARS, NO_RESPONSE_LOCKOUT_DAYS, RESPONSE_WINDOW_HOURS } from "@/config/rules";
 import { listMessages } from "@/server/chat";
 import { memberContext } from "@/server/context";
 import { getIntroductionFor, respondByFor, type IntroductionDetail } from "@/server/introductions";
 import { ordersFor } from "@/server/payments";
 import { getProfileFor, type ProfileView } from "@/server/profiles";
+import { blockThroughAnswerNamesHer } from "@/server/safety";
 
 import { ConfirmInPlace } from "../../introductions/ConfirmInPlace";
 import { myAnswerInIntroduction } from "../../introductions/lookups";
@@ -31,7 +27,7 @@ import { momentLabel, timeLeftWords } from "../../introductions/when";
 import { ProfileCard } from "../../person/ProfileCard";
 import { MessageRows } from "../MessageRows";
 import { toLine, type MessageLine } from "../messages";
-import { feeOffer, paymentLines, refundRule } from "../money";
+import { feeBackIfYouEnd, feeOffer, paymentLines, refundRule } from "../money";
 import { closeAction, markMetAction, respondYesAction, stepBackAction, withdrawAction } from "./actions";
 import { Conversation } from "./Conversation";
 
@@ -60,14 +56,22 @@ async function IntroductionScreen({ params }: { params: PageProps<"/chat/[id]">[
   if (!detail) notFound();
 
   // The writer of the answer acts against the person who asked through his
-  // own answer, so the menu never needs her id (see BlockReport).
+  // own answer, so the menu never needs her id (see BlockReport). He may block
+  // her only while this introduction names her to him; once it has ended
+  // without his reply he has not been told who she is, and the menu offers a
+  // report alone.
   let target: BlockReportTarget | null = null;
+  let canBlock = true;
   if (detail.myRole === "answerer") {
     const answerId = await myAnswerInIntroduction(db, member.userId, id);
-    if (answerId) target = { kind: "answer", answerId };
+    if (answerId) {
+      target = { kind: "answer", answerId };
+      canBlock = await blockThroughAnswerNamesHer(db, member.userId, answerId, now);
+    }
   } else if (detail.otherId) {
     target = { kind: "member", memberId: detail.otherId };
   }
+  const menu: MenuTarget = target ? { target, canBlock } : null;
 
   const stage = stageOf(detail.status, respondByFor(detail.createdAt), now);
 
@@ -77,10 +81,10 @@ async function IntroductionScreen({ params }: { params: PageProps<"/chat/[id]">[
       ? await getProfileFor(db, member.userId, detail.otherId, now, { recordView: true })
       : null;
     if (!profile) return <NoLongerAvailable />;
-    return <OfferToMe detail={detail} profile={profile} now={now} target={target} />;
+    return <OfferToMe detail={detail} profile={profile} now={now} target={menu} />;
   }
 
-  if (stage === "waiting") return <OfferFromMe detail={detail} target={target} />;
+  if (stage === "waiting") return <OfferFromMe detail={detail} target={menu} />;
 
   const conversation = await listMessages(db, member.userId, id, {}, now);
   const payment =
@@ -95,7 +99,7 @@ async function IntroductionScreen({ params }: { params: PageProps<"/chat/[id]">[
         messages={conversation.messages.map(toLine)}
         canSend={conversation.canSend}
         payment={payment}
-        target={target}
+        target={menu}
       />
     );
   }
@@ -109,7 +113,7 @@ async function IntroductionScreen({ params }: { params: PageProps<"/chat/[id]">[
           : { ok: false, message: conversation.message }
       }
       payment={payment}
-      target={target}
+      target={menu}
     />
   );
 }
@@ -145,12 +149,17 @@ function ReasonField({ id }: { id: string }) {
   );
 }
 
+/** What the menu is aimed at, and whether it may offer a block (see `IntroductionScreen`). Null for no menu. */
+type MenuTarget = { target: BlockReportTarget; canBlock: boolean } | null;
+
 /**
  * Block or report the other person. The page is about one introduction, so a
  * report from here says which, and an upheld one can return a fee paid for it.
  */
-function Menu({ target, introductionId }: { target: BlockReportTarget | null; introductionId: string }) {
-  return target ? <BlockReport target={target} introductionId={introductionId} /> : null;
+function Menu({ target, introductionId }: { target: MenuTarget; introductionId: string }) {
+  return target ? (
+    <BlockReport target={target.target} canBlock={target.canBlock} introductionId={introductionId} />
+  ) : null;
 }
 
 type Payment = { paid: boolean; lines: string[] } | null;
@@ -210,7 +219,7 @@ function OfferToMe({
   detail: IntroductionDetail;
   profile: ProfileView;
   now: Date;
-  target: BlockReportTarget | null;
+  target: MenuTarget;
 }) {
   const name = nameFor(detail.otherFirstName);
   const respondBy = respondByFor(detail.createdAt);
@@ -298,7 +307,7 @@ function OfferToMe({
 
 // ---------------------------------------------- waiting, seen by the asker
 
-function OfferFromMe({ detail, target }: { detail: IntroductionDetail; target: BlockReportTarget | null }) {
+function OfferFromMe({ detail, target }: { detail: IntroductionDetail; target: MenuTarget }) {
   const Name = nameToStart(detail.otherFirstName);
   return (
     <>
@@ -364,7 +373,7 @@ function OpenConversation({
   messages: MessageLine[];
   canSend: boolean;
   payment: Payment;
-  target: BlockReportTarget | null;
+  target: MenuTarget;
 }) {
   const Name = nameToStart(detail.otherFirstName);
   return (
@@ -403,7 +412,7 @@ function OpenConversation({
           <ConfirmInPlace label="Close this conversation">
             <p className="pencil max-w-[34rem]">
               The conversation ends for both of you, and neither of you can see the other any longer. {Name} is told
-              only that it has ended.
+              only that it has ended.{detail.myRole === "asker" ? ` ${feeBackIfYouEnd()}` : null}
             </p>
             <ActionForm action={closeAction.bind(null, detail.id)} className="space-y-3">
               <ReasonField id="close-reason" />
@@ -417,8 +426,7 @@ function OpenConversation({
             <ConfirmInPlace label="Withdraw the introduction">
               <p className="pencil max-w-[34rem]">
                 You can withdraw at any time. {Name} loses your profile and this conversation at once, and is told
-                only that the introduction was withdrawn. If they paid to say yes less than {REFUND_IF_WITHDRAWN_HOURS}{" "}
-                hours ago, the fee goes back to them.
+                only that the introduction was withdrawn. {feeBackIfYouEnd()}
               </p>
               <ActionForm action={withdrawAction.bind(null, detail.id)} className="space-y-3">
                 <ReasonField id="withdraw-reason" />
@@ -447,7 +455,7 @@ function Ended({
   detail: IntroductionDetail;
   conversation: { ok: true; messages: MessageLine[] } | { ok: false; message: string };
   payment: Payment;
-  target: BlockReportTarget | null;
+  target: MenuTarget;
 }) {
   const Name = nameToStart(detail.otherFirstName);
   // Still marked open, but this member can no longer read it (a block, or an
@@ -472,7 +480,7 @@ function Ended({
       </Sheet>
 
       <div className="mt-6 space-y-6">
-        {/* Only after a conversation that took place and was not ended by a block or a suspension: the server's rule. */}
+        {/* Only after a conversation that took place and was not ended by a block or a suspension, and never to someone who has since blocked the other: the server's rule (mayMarkMetOn). */}
         <MetSection detail={detail} canSay={detail.status === "closed" && detail.mayMarkMet} />
         <PaymentLines payment={payment} />
         <Menu target={target} introductionId={detail.id} />

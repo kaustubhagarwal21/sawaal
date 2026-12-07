@@ -15,7 +15,7 @@ import {
 import type { ConsentItemId, CurrentConsent } from "@/server/consents";
 import type { Fee, OrderLine } from "@/server/payments";
 
-import { dateLabel } from "./dates";
+import { dateLabel, momentLabel } from "./dates";
 
 /**
  * The words of the account page, worked out from what the server returns.
@@ -73,6 +73,8 @@ export type ConsentLine = {
   /** What changing the answer does, when that needs saying. */
   consequence: string | null;
   offer: ConsentOffer | null;
+  /** Withdrawing takes one more tap, because it pauses the profile or cannot be undone. */
+  confirmFirst: boolean;
 };
 
 const PAUSES_PROFILE =
@@ -99,8 +101,10 @@ function consequenceOf(
   if (consent.item === "import:college") {
     // Said the same way whether no college ever came across or one was removed when this was withdrawn.
     if (!giveable) return "No college is held for you. A college can be brought across only while verifying.";
+    // Removing the college is a change of those choices, recorded like any other (withdrawConsent), so it too
+    // applies only from now on. Those records hold the college as a keyed hash, so the line says that much stays.
     return consent.granted
-      ? "Withdrawing it removes your college: it can no longer appear on your profile, and the tick that keeps you apart from people from your college is cleared. A college can be brought across only while verifying, so it cannot be given again afterwards."
+      ? "Withdrawing it removes your college: it can no longer appear on your profile, and the tick that keeps you apart from people from your college is cleared. As with the choices above, questions already open stay as they were: to judge them as before, only a scrambled form of the college (a hash) stays, in the dated record of each such change. A college can be brought across only while verifying, so it cannot be given again afterwards."
       : null;
   }
   if (consent.item === "email:product_news") {
@@ -137,6 +141,8 @@ export function consentLines(consents: readonly CurrentConsent[], facts: Consent
         binding,
         consequence: consequenceOf(consent, binding, giveable, offer),
         offer,
+        // Withdrawing a binding consent pauses the profile, and a withdrawn college can never be given again.
+        confirmFirst: offer?.choice === "withdraw" && (binding || consent.item === "import:college"),
       };
     });
 }
@@ -259,17 +265,68 @@ export function addressCount(count: number): string {
   return `${count} ${count === 1 ? "address" : "addresses"}`;
 }
 
+/**
+ * Said in place of the button while the list guards an open question of the
+ * member's own (questionTheListGuards): until when it cannot be cleared, and
+ * why. Closing the question is mentioned only while the question page offers
+ * it, which is while the question is still taking answers.
+ */
+export function clearingWaits(until: Date, closable: boolean): string {
+  const why =
+    `Your list cannot be cleared until ${momentLabel(until)}. Until then it keeps your question from the people ` +
+    "you had listed when you posted it, and clearing it would show the question to them.";
+  return closable ? `${why} If you close the question first, you can clear the list straight away.` : why;
+}
+
+/**
+ * What clearing does, said before the member clears: one rule for the
+ * questions they ask and one for the questions they answer (a member who does
+ * both is told both). Each exists so that clearing can never show anyone who
+ * asked a question that is already open. Closing early is named with the
+ * condition the question page offers it under (see clearingWaits), so that a
+ * question with all its answers is not promised a way out it does not have.
+ */
+export function clearingRules(roles: { canAsk: boolean; canAnswer: boolean }): string[] {
+  const rules: string[] = [];
+  if (roles.canAsk) {
+    rules.push(
+      `If the list holds any address when you post a question, it cannot be cleared for ${QUESTION_OPEN_DAYS} days ` +
+        "unless you close the question while it is still taking answers: until then it keeps that question from " +
+        "those people, and clearing it would show the question to them.",
+    );
+  }
+  if (roles.canAnswer) {
+    rules.push(
+      "Clearing it stops the questions open at that moment from being shown to you, so that clearing cannot be used " +
+        "to find out who asked one. Questions posted afterwards are shown as usual.",
+    );
+  }
+  return rules;
+}
+
+/** The sentence after the list was cleared. Someone who answers is told what happens to the questions open now. */
+export function afterClearing(canAnswer: boolean): string {
+  const cleared = "Cleared. Your avoid list is empty.";
+  return canAnswer
+    ? `${cleared} Questions that were already open are no longer shown to you; new ones are, as usual.`
+    : cleared;
+}
+
 // ---------------------------------------------------------- privacy choices
 
 /**
  * The sentence after the privacy choices are saved. A change applies only to
  * questions posted afterwards, so that ticking and unticking can never be
  * used to find out who asked a question that is already open.
+ *
+ * Without a college the college tick compares nothing. That is said in the
+ * consent line's words, because the member may have brought one across and
+ * withdrawn it, and a college can never be added later.
  */
 export function privacySaved(hideFromCollege: boolean, collegeKnown: boolean): string {
   const saved = "Saved. It applies to questions posted from now on.";
   if (hideFromCollege && !collegeKnown) {
-    return `${saved} You did not bring a college across, so the college tick has nothing to compare yet.`;
+    return `${saved} No college is held for you, so the college tick has nothing to compare.`;
   }
   return saved;
 }

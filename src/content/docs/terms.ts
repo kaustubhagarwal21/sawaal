@@ -109,6 +109,7 @@ export const TERMS_DOC: Doc = {
       paragraphs: [
         "In a live service a refund would go back to the payment method it came from. In this prototype the payment record is marked refunded and you are told.",
         "There is no refund because a conversation that did begin went nowhere. That is said here so that nobody pays expecting otherwise.",
+        `If you end the introduction yourself before ${REFUND_IF_SILENT_DAYS} days have passed since your yes, only a report you made about the asker in it can still return the fee.`,
         "The fee is returned in full in each of these cases:",
       ],
       bullets: [
@@ -116,7 +117,7 @@ export const TERMS_DOC: Doc = {
         "The asker ends the introduction, by withdrawing, closing or blocking, without having written to you since your yes, however long after it.",
         `The asker withdraws within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes, or closes or blocks within that time, whatever was said.`,
         "The asker deletes their account, or is removed by the service, while the two of you are talking.",
-        "A report you made about the asker in that introduction is upheld.",
+        "A report you made about the asker in that introduction is upheld, or is still waiting for review when they delete their account.",
       ],
     },
     {

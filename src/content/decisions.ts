@@ -574,8 +574,8 @@ export const DECISIONS: Decision[] = [
   {
     id: "price-at-his-yes",
     title: `${FEE}, and only at his yes`,
-    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to an introduction from a named person. ${FIRST_INTRODUCTION_FREE ? "His first is free, and he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she writes nothing for ${REFUND_IF_SILENT_DAYS} days, ends it without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours, deletes her account or is removed while they talk, or his report about her is upheld.`,
-    why: `The brief says users will not pay and use the free part. I agree, so the free part is the whole product, and the charge comes when something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
+    decision: `Asking, answering, being read, the Readout, chat and every safety control are free. The one charge is ${FEE} when an answerer says yes to a named person's introduction. ${FIRST_INTRODUCTION_FREE ? "His first is free; he" : "He"} has ${countOf(WAIVERS_PER_YEAR, "waiver")} a year. It is refunded if she writes nothing for ${REFUND_IF_SILENT_DAYS} days after his yes, ends it without writing or within ${REFUND_IF_WITHDRAWN_HOURS} hours of it, deletes her account or is removed while they talk, or his report about her is upheld or unreviewed when she deletes her account.`,
+    why: `The brief says users will not pay and use the free part. I agree: the free part is the whole product, and the charge comes when something he wanted has happened. ${FEE} is less than a cappuccino in Bengaluru, and I moved off Rs 199 because other answers to this brief charge it. I do not claim to earn only when people meet: I cannot know that they meet.`,
     evidence: [
       EVIDENCE.subscriptionConversion,
       EVIDENCE.naukriConversion,
@@ -586,18 +586,18 @@ export const DECISIONS: Decision[] = [
     rejected: [
       {
         option: "A monthly subscription at Rs 149 to 199",
-        reason: "The nearest benchmarks convert at about 1 to 3 in 100.",
+        reason: "The nearest benchmarks convert about 1 to 3 in 100.",
       },
       {
         option: "Charging to answer",
-        reason: "My own first design. Paying to be read by someone who may never choose you is paying for hope.",
+        reason: "My first design. Paying to be read by someone who may never choose you is paying for hope.",
       },
       {
         option: "A Rs 99 commitment fee or deposit to confirm a date",
         reason: "It needs the service to arrange dates and hold members' money: I do neither.",
       },
     ],
-    assumption: `That a man chosen by a named person will pay about a coffee's price to say yes. The right price is unknown: a pilot would test Rs 99, ${FEE} and Rs 249 on separate groups.`,
+    assumption: `That a man chosen by a named person will pay about a coffee's price to say yes. The right price is unknown: a pilot would compare Rs 99, ${INTRODUCTION_FEE_INR} and 249.`,
   },
   {
     id: "nothing-else-for-sale",

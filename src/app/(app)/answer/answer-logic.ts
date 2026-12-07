@@ -28,18 +28,23 @@ export function noun(count: number, singular: string, plural = `${singular}s`): 
  * not_read_in_time  nobody read it within UNREAD_RETURN_DAYS
  * followup_waiting  the person who asked sent one follow-up and his reply is due
  * introduced        the person who asked introduced themselves
+ * taken_back        he took it back ("Stop showing my profile to this person")
  */
 export type AnswerStatus =
   | { kind: "waiting"; notReadInTimeAt: Date | null }
   | { kind: "read" }
   | { kind: "not_read_in_time" }
   | { kind: "followup_waiting"; dueAt: Date }
-  | { kind: "introduced" };
+  | { kind: "introduced" }
+  | { kind: "taken_back" };
 
 export function answerStatus(
   answer: Pick<MyAnswer, "state" | "createdAt" | "followup">,
   now: Date,
 ): AnswerStatus {
+  // He took it back: that is the last word on it, and a follow-up on it no
+  // longer waits for his reply (the server refuses one).
+  if (answer.state === "taken_back") return { kind: "taken_back" };
   // An introduction is the biggest news an answer can have, so it outranks a
   // follow-up still waiting: the two can now talk to each other directly.
   if (answer.state === "introduced") return { kind: "introduced" };
@@ -109,9 +114,10 @@ export function whyNoQuestions(
  * stops counting, or null if none counts.
  *
  * An answer counts from the moment it is written for WEEK_DAYS, unless it was
- * not read in time, in which case it has stopped counting already. This is a
- * fact about his past answers, not a promise of a new one: the allowance
- * itself can change as the city's numbers change.
+ * not read in time, in which case it has stopped counting already. One he
+ * took back still counts, as the server counts it. This is a fact about his
+ * past answers, not a promise of a new one: the allowance itself can change
+ * as the city's numbers change.
  */
 export function oldestCountedAnswerStopsCounting(
   answers: readonly Pick<MyAnswer, "createdAt" | "state">[],

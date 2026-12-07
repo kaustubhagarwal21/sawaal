@@ -17,7 +17,7 @@ import { addDays } from "@/lib/time";
 
 import { isLiveAt } from "./lapses";
 import { recordEvent } from "./notices";
-import { REFUND_REASONS, askerWroteSince, refundIntroductionFee } from "./refunds";
+import { REFUND_REASONS, askerWroteSince, refundIntroductionFee, silentRefundDueAt } from "./refunds";
 import { fail, type Result } from "./result";
 
 /**
@@ -164,7 +164,13 @@ export async function chargeIntroductionFee(
  * writing after his yes, the fee goes back whatever the timing: ending it is
  * not a reply. That refund is normally made the moment she ends it (see
  * `refundWhenAskerEnds`); finding it here as well means none is ever missed.
- * If he ended it, he chose to stop, and nothing goes back.
+ *
+ * If he ended it (closed it, or blocked her), he chose to stop, and nothing
+ * goes back, with one exception: if he ended it at or after the moment her
+ * silence had earned him the fee back (`silentRefundDueAt`), that refund was
+ * already owed, and ending the conversation before this job ran must not
+ * lose it. His close pays it at once (`refundWhenAnswererEnds`); a block of
+ * his does not, so it is found here.
  *
  * Returns how many introductions were refunded. The demo clock calls this.
  */
@@ -174,8 +180,11 @@ export async function settleRefunds(db: Db, now: Date): Promise<number> {
     .selectDistinct({
       id: introductions.id,
       askerId: introductions.askerId,
+      answererId: introductions.answererId,
       status: introductions.status,
       respondedAt: introductions.respondedAt,
+      endedAt: introductions.endedAt,
+      endedBy: introductions.endedBy,
     })
     .from(introductions)
     .innerJoin(orders, and(eq(orders.introductionId, introductions.id), eq(orders.status, "paid")))
@@ -185,6 +194,13 @@ export async function settleRefunds(db: Db, now: Date): Promise<number> {
         or(
           and(eq(introductions.status, "open"), lte(introductions.respondedAt, cutoff)),
           and(inArray(introductions.status, ["withdrawn", "closed"]), eq(introductions.endedBy, introductions.askerId)),
+          // Ended by him: only one whose days of silence have run out can
+          // qualify, and the exact moment is checked below.
+          and(
+            eq(introductions.status, "closed"),
+            eq(introductions.endedBy, introductions.answererId),
+            lte(introductions.respondedAt, cutoff),
+          ),
         ),
       ),
     );
@@ -192,9 +208,14 @@ export async function settleRefunds(db: Db, now: Date): Promise<number> {
   let refunded = 0;
   for (const introduction of waiting) {
     if (introduction.respondedAt === null) continue;
+    const endedByHim = introduction.endedBy === introduction.answererId;
+    if (endedByHim && (introduction.endedAt === null || introduction.endedAt < silentRefundDueAt(introduction.respondedAt))) {
+      continue;
+    }
     if (await askerWroteSince(db, introduction, introduction.respondedAt)) continue;
 
-    const reason = introduction.status === "open" ? REFUND_REASONS.silentForDays : REFUND_REASONS.endedWithoutReply;
+    const endedByHer = introduction.endedBy === introduction.askerId;
+    const reason = endedByHer ? REFUND_REASONS.endedWithoutReply : REFUND_REASONS.silentForDays;
     const amount = await refundIntroductionFee(db, introduction.id, reason, now);
     if (amount > 0) refunded += 1;
   }

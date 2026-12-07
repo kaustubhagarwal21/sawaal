@@ -110,6 +110,19 @@ function StatusLine({ status, now, answer }: { status: AnswerStatus; now: Date; 
           <FollowupHistory answer={answer} now={now} />
         </>
       );
+
+    // The same words whoever asked: they speak of this answer only.
+    case "taken_back":
+      return (
+        <>
+          <p className="font-medium">You stopped showing your profile through this answer.</p>
+          <p className="pencil mt-0.5">
+            The person who asked can no longer open your profile through it or introduce themselves to you through it.
+            Taking it back does not return it to your weekly allowance.
+          </p>
+          <FollowupHistory answer={answer} now={now} takenBack />
+        </>
+      );
   }
 }
 
@@ -141,9 +154,10 @@ function FollowupWaiting({ answer, dueAt, now }: { answer: MyAnswer; dueAt: Date
 /**
  * A follow-up that is no longer waiting for him: the question, and his reply
  * if he sent one or a plain note if the time ran out. (After an introduction
- * the two can talk directly, so a follow-up still open then needs no box.)
+ * the two can talk directly, so a follow-up still open then needs no box. One
+ * on an answer he took back no longer waits for him, and says so.)
  */
-function FollowupHistory({ answer, now }: { answer: MyAnswer; now: Date }) {
+function FollowupHistory({ answer, now, takenBack = false }: { answer: MyAnswer; now: Date; takenBack?: boolean }) {
   const followup = answer.followup;
   if (followup === null) return null;
   const outcome = followupOutcome(followup, now);
@@ -158,6 +172,9 @@ function FollowupHistory({ answer, now }: { answer: MyAnswer; now: Date }) {
         </>
       ) : null}
       {outcome === "ran_out" ? <p className="pencil mt-1">The time to reply ran out.</p> : null}
+      {outcome === "open" && takenBack ? (
+        <p className="pencil mt-1">It no longer waits for your reply, because you took the answer back.</p>
+      ) : null}
     </div>
   );
 }

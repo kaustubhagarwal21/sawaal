@@ -1,18 +1,23 @@
 import { describe, expect, it } from "vitest";
 
+import { QUESTION_OPEN_DAYS } from "@/config/rules";
 import { avoidList, events, orders, outbox } from "@/db/schema";
+import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
 import {
   AVOID_LIST_CLEARED,
+  CLEARING_WAITS,
   addToAvoidList,
   avoidEachOther,
   avoidListSize,
   clearAvoidList,
   excludedByAvoidLists,
   hashEmail,
+  questionTheListGuards,
 } from "./avoid";
+import { closeQuestion } from "./questions";
 import { refundIntroductionFee } from "./refunds";
 
 describe("the avoid list", () => {
@@ -60,6 +65,78 @@ describe("the avoid list", () => {
     expect(recorded).toHaveLength(1);
     expect(recorded[0]).toMatchObject({ type: AVOID_LIST_CLEARED, userId: ananya.id, meta: null });
     expect(recorded[0].at.getTime()).toBe(NOW.getTime());
+  });
+
+  it("refuses to clear an asker's list while her question is open, saying why and when it can be cleared", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], NOW);
+    await makeQuestion(db, ananya.id, { openedAt: NOW });
+
+    expect(await clearAvoidList(db, ananya.id, addHours(NOW, 1))).toEqual({
+      ok: false,
+      error: "question_open",
+      message: CLEARING_WAITS,
+    });
+    expect(CLEARING_WAITS).toContain(`${QUESTION_OPEN_DAYS} days after you posted the question`);
+    expect(CLEARING_WAITS).toContain("closing the question while it is still taking answers");
+    expect(CLEARING_WAITS).not.toMatch(/[—!]/);
+  });
+
+  it("has nothing to refuse when the list is already empty", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await makeQuestion(db, ananya.id, { openedAt: NOW });
+
+    expect(await clearAvoidList(db, ananya.id, addHours(NOW, 1))).toEqual({ ok: true });
+    expect(await db.select().from(events)).toEqual([]);
+  });
+});
+
+describe("the question an asker's list guards", () => {
+  it("is her question that is not closed and is still within its days, with when those days end and its answers so far", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const rohit = await makeAnswerer(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addHours(NOW, -1));
+    await addToAvoidList(db, rohit.id, ["ex@example.com"], addHours(NOW, -1));
+    expect(await questionTheListGuards(db, ananya.id, NOW)).toBeNull();
+
+    const question = await makeQuestion(db, ananya.id, { openedAt: NOW });
+    await makeAnswer(db, question.id, rohit.id);
+    const until = addDays(NOW, QUESTION_OPEN_DAYS);
+
+    expect(await questionTheListGuards(db, ananya.id, addHours(NOW, 1))).toEqual({
+      questionId: question.id,
+      openedAt: NOW,
+      until,
+      answers: 1,
+    });
+    expect(await questionTheListGuards(db, ananya.id, until)).toBeNull();
+    // Someone who asks nothing has no question for a list to guard.
+    expect(await questionTheListGuards(db, rohit.id, NOW)).toBeNull();
+  });
+
+  it("is nothing when no address on her list was there when the question was posted", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await makeQuestion(db, ananya.id, { openedAt: NOW });
+    expect(await questionTheListGuards(db, ananya.id, addHours(NOW, 1))).toBeNull();
+
+    // Added afterwards, an address applies from her next question, not to this one.
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addHours(NOW, 1));
+    expect(await questionTheListGuards(db, ananya.id, addHours(NOW, 2))).toBeNull();
+  });
+
+  it("is nothing once she has closed her question", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    await addToAvoidList(db, ananya.id, ["ex@example.com"], addHours(NOW, -1));
+    const question = await makeQuestion(db, ananya.id, { openedAt: NOW });
+
+    await closeQuestion(db, ananya.id, question.id, addHours(NOW, 1));
+
+    expect(await questionTheListGuards(db, ananya.id, addHours(NOW, 2))).toBeNull();
   });
 });
 

@@ -15,11 +15,13 @@ import type { Readout } from "@/server/readout";
 
 export type PeriodSummary = {
   days: number;
-  /** Answers he wrote in the period. The next three always add up to this. */
+  /** Answers he wrote in the period. The next four always add up to this. */
   written: number;
   read: number;
   notReadInTime: number;
   waiting: number;
+  /** Answers he took back ("Stop showing my profile to this person"), whether or not they had been read. */
+  takenBack: number;
   /** Introductions made to him in the period. */
   introductions: number;
 };
@@ -33,10 +35,12 @@ function inLast(days: number, at: Date, now: Date): boolean {
  * One summary for each period in REPORT_PERIODS_DAYS.
  *
  * The states of his answers are counted from his own list of answers (the
- * same states he sees on his home screen), so read, not read in time and
- * waiting add up to what he wrote. An answer that led to an introduction was
- * read first, so it counts as read. Introductions come from the Readout,
- * whose `week` and `month` are the first and second of REPORT_PERIODS_DAYS.
+ * same states he sees on his home screen), so read, not read in time, waiting
+ * and taken back add up to what he wrote. An answer that led to an
+ * introduction was read first, so it counts as read. One he took back counts
+ * only as taken back, as his list shows it. Introductions come from the
+ * Readout, whose `week` and `month` are the first and second of
+ * REPORT_PERIODS_DAYS.
  */
 export function periodSummaries(
   readout: Pick<Readout, "mine">,
@@ -58,6 +62,7 @@ export function periodSummaries(
       read: inState("read", "introduced"),
       notReadInTime: inState("not_read_in_time"),
       waiting: inState("waiting"),
+      takenBack: inState("taken_back"),
       introductions,
     };
   });

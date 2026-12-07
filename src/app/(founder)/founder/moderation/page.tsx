@@ -56,8 +56,13 @@ async function Queue() {
             <p className="max-w-[36rem] text-ink-soft">
               Dismiss if nothing was wrong: a profile hidden by this report alone is shown again. Warn to do the same
               and send the member a reminder of the rules. Suspend to remove the member: every introduction of theirs
-              ends, and the fee for the introduction reported is returned. The person who reported is told only that
-              their report was reviewed.
+              ends. The person who reported is told only that their report was reviewed.
+            </p>
+            <p className="max-w-[36rem] text-ink-soft">
+              A warning upholds the report as a suspension does. When an upheld report is about an introduction, the
+              fee paid for it is returned only if the member reported is the one who introduced themselves. A
+              suspension also returns the fee of every conversation it ends with someone who paid to talk to the
+              member.
             </p>
             <Sheet>
               <ul className="divide-y divide-rule">

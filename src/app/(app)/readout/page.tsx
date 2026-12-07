@@ -111,11 +111,17 @@ function PeriodSheet({ period }: { period: PeriodSummary }) {
       <p className="mt-2">
         You wrote <Blank>{period.written}</Blank> {noun(period.written, "answer")}.
       </p>
-      {period.written > 0 ? (
+      {period.takenBack > 0 ? (
         <p className="mt-1">
-          Of those, <Blank>{period.read}</Blank> {noun(period.read, "has", "have")} been read,{" "}
-          <Blank>{period.notReadInTime}</Blank> {noun(period.notReadInTime, "was", "were")} not read in time and{" "}
-          <Blank>{period.waiting}</Blank> {noun(period.waiting, "is", "are")} still waiting to be read.
+          You took <Blank>{period.takenBack}</Blank> of them back.
+        </p>
+      ) : null}
+      {period.written > period.takenBack ? (
+        <p className="mt-1">
+          {period.takenBack > 0 ? "Of the rest" : "Of those"}, <Blank>{period.read}</Blank>{" "}
+          {noun(period.read, "has", "have")} been read, <Blank>{period.notReadInTime}</Blank>{" "}
+          {noun(period.notReadInTime, "was", "were")} not read in time and <Blank>{period.waiting}</Blank>{" "}
+          {noun(period.waiting, "is", "are")} still waiting to be read.
         </p>
       ) : null}
       <p className="mt-1">

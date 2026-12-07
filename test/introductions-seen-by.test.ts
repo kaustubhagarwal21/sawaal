@@ -102,7 +102,7 @@ describe("a person I introduced myself to", () => {
   it("sees everything after a yes, and the introduction can still be withdrawn, or the conversation closed", () => {
     const line = seenByLine(entry({ ...mine, access: "full", lastOpenedAt: NOW }));
     expect(line.sees).toBe("Rohit said yes and can see your whole profile.");
-    expect(line.opened).toBe("Rohit opened it on Fri 20 Nov, 5:30 pm.");
+    expect(line.opened).toBe("Rohit opened it on Fri 20 Nov.");
     expect(line.actions).toEqual([
       { kind: "withdraw", introductionId: INTRODUCTION_ID },
       { kind: "close", introductionId: INTRODUCTION_ID },
@@ -114,6 +114,25 @@ describe("a person I introduced myself to", () => {
     for (const access of ["intro", "full"] as const) {
       const line = seenByLine(entry({ ...mine, access }));
       for (const text of [line.who, line.sees, line.since, line.opened]) expectHouseStyle(text);
+    }
+  });
+});
+
+describe("when a named person last opened my profile", () => {
+  // Two opens on the same day in India: 9:32 am and 9:02 pm.
+  const MORNING = new Date("2026-11-20T04:02:00Z");
+  const EVENING = new Date("2026-11-20T15:32:00Z");
+
+  it("is given as the day, never the minute, so it cannot be lined up with the moment a question's answer was read", () => {
+    const lines = [
+      { reason: "i_answered" as const, viewerName: "Meera", introductionId: INTRODUCTION_ID, until: null },
+      { reason: "i_introduced_myself" as const, viewerName: "Rohit", introductionId: INTRODUCTION_ID, until: null },
+    ];
+    for (const named of lines) {
+      const opened = (at: Date) => seenByLine(entry({ ...named, lastOpenedAt: at })).opened;
+      expect(opened(MORNING)).toBe(`${named.viewerName} opened it on Fri 20 Nov.`);
+      expect(opened(EVENING)).toBe(opened(MORNING));
+      expect(opened(EVENING)).not.toMatch(/\d{1,2}:\d{2}/);
     }
   });
 });
@@ -148,7 +167,12 @@ describe("after a change on the page", () => {
   it("says what changed, and nothing for anything it does not know", () => {
     expect(afterChange("withdrawn")).toBe("You withdrew the introduction. They can no longer see your profile.");
     expect(afterChange("closed")).toBe("The conversation is closed. They can no longer see your profile.");
-    expect(afterChange("stopped")).toBe("Done. The person who asked can no longer see your profile.");
+    // Stopping took his answer back: it speaks of that answer only, so it is true whoever asked.
+    expect(afterChange("stopped")).toBe(
+      "Done. Your answer no longer shows your profile to the person who asked, and they can no longer introduce themselves to you through it.",
+    );
+    // Nothing on this page blocks anyone, so it never says that it did.
+    expect(afterChange("blocked")).toBeNull();
     expect(afterChange("something else")).toBeNull();
     expect(afterChange(undefined)).toBeNull();
   });

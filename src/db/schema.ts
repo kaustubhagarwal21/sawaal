@@ -318,7 +318,12 @@ export const answers = pgTable(
     followupReply: text("followup_reply"),
     followupRepliedAt: moment("followup_replied_at"),
 
-    /** Set when an undecided answer timed out and the writer got his slot back. */
+    /**
+     * Set when the answer left her hands: an undecided answer timed out and
+     * the writer got his slot back, or the writer took it back ("Stop showing
+     * my profile to this person") and his slot stays used. Which of the two is
+     * told by one test, `howAnswerReturned` in src/lib/answer-return.ts.
+     */
     slotReturnedAt: moment("slot_returned_at"),
   },
   (table) => [
@@ -517,7 +522,27 @@ export const orders = pgTable(
 // Bookkeeping
 // ======================================================================
 
-/** Things that happened, for the funnel on the founder's page. Never shown to other members. */
+/**
+ * Things that happened, each with its moment. No published figure is counted
+ * from them, and they are never shown to other members.
+ *
+ * Some kinds of line are read back and decide what the service does, so to
+ * stop writing one, or to delete old ones, changes the service. Every reader
+ * is listed here (src/content/content.test.ts checks the list against the
+ * code):
+ *   - src/server/apart.ts reads privacy_choices_set, avoid_list_cleared,
+ *     profile_updated and joined, to judge a question by the choices each
+ *     person had when it reached them;
+ *   - src/app/(site)/join/progress.ts reads privacy_choices_set, to know
+ *     whether a member has sent the privacy step of joining;
+ *   - src/server/safety.ts reads report_filed, to know whether a report hid
+ *     its subject at once: only a report that did keeps a profile hidden
+ *     while it waits for review, and only such a report uses up its
+ *     reporter's one immediate hide of that person;
+ *   - src/server/lapses.ts reads paused and report_filed, to know whether an
+ *     asker went out of view during an answerer's time to respond to her
+ *     introduction: if she did, letting it lapse does not lock him out.
+ */
 export const events = pgTable(
   "events",
   {

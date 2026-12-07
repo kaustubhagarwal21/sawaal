@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it } from "vitest";
 
+import { UNREAD_RETURN_DAYS } from "@/config/rules";
 import type { Db } from "@/db";
 import * as schema from "@/db/schema";
 import { answers, members } from "@/db/schema";
@@ -50,8 +51,26 @@ describe("the weekly allowance in use", () => {
     expect(await answersUsedThisWeek(db, rohit.id, NOW)).toBe(1);
     expect(await answersLeftThisWeek(db, rohit.id, "bengaluru", NOW)).toBe(2);
 
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, fresh.id));
+    // Marked as the job marks an answer nobody read in time: at the end of its days.
+    await db.update(answers).set({ slotReturnedAt: addDays(NOW, UNREAD_RETURN_DAYS) }).where(eq(answers.id, fresh.id));
     expect(await answersUsedThisWeek(db, rohit.id, NOW)).toBe(0);
+  });
+
+  it("keeps counting an answer its writer took back, read or not", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db);
+    const rohit = await makeAnswerer(db);
+    const unread = await makeAnswer(db, (await makeQuestion(db, ananya.id)).id, rohit.id);
+    const kept = await makeAnswer(db, (await makeQuestion(db, ananya.id)).id, rohit.id, {
+      decision: "keep",
+      decidedAt: NOW,
+      readAt: NOW,
+    });
+
+    for (const answer of [unread, kept]) {
+      await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+    }
+    expect(await answersUsedThisWeek(db, rohit.id, NOW)).toBe(2);
   });
 });
 

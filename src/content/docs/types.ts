@@ -25,8 +25,13 @@ export type Doc = {
   sections: DocSection[];
 };
 
-/** Every page was last worded in the same month, so the date lives in one place. */
-export const DOCS_UPDATED = "November 2026";
+/**
+ * The six pages are dated together, by the month in which the latest of them
+ * was changed, so the date lives in one place. It is never used as the date
+ * of a finding: a sentence that says when something was found names its own
+ * month, so that moving this date cannot change what a page claims.
+ */
+export const DOCS_UPDATED = "December 2026";
 
 /**
  * Nobody operates this prototype, so the details a real service must publish

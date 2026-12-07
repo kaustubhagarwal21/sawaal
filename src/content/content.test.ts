@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { introductionRuleParts, introductionRuleSentence } from "@/app/(app)/question/question-view";
 import {
   AGE_BAND_YEARS,
   ALLOWANCE_MAX,
@@ -434,20 +435,100 @@ describe("a first year's money, as the founder's Books work it out", () => {
   });
 });
 
+/** The project's folder, two levels above this file. */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/**
+ * The words of a screen as its source file has them, with the markup's line
+ * breaks and spacing marks taken out, so that a sentence split over several
+ * lines can be looked for in one piece.
+ */
+function screenWords(fromRoot: string): string {
+  return readFileSync(path.join(ROOT, fromRoot), "utf8").replace(/\{" "\}/g, " ").replace(/\s+/g, " ");
+}
+
+/** Checks a screen's words for a sentence, and on failure names the sentence rather than printing the whole file. */
+function expectSaid(words: string, sentence: string, said = true): void {
+  expect(words.includes(sentence), `${said ? "should say" : "should no longer say"}: ${sentence}`).toBe(said);
+}
+
 describe("refunds, wherever a page states them", () => {
+  it("are told to the founder as a decision on a report returns them", () => {
+    const moderation = screenWords("src/app/(founder)/founder/moderation/page.tsx");
+    expectSaid(moderation, "A warning upholds the report as a suspension does.");
+    expectSaid(
+      moderation,
+      "When an upheld report is about an introduction, the fee paid for it is returned only if the member reported is the one who introduced themselves.",
+    );
+    expectSaid(
+      moderation,
+      "A suspension also returns the fee of every conversation it ends with someone who paid to talk to the member.",
+    );
+    expectSaid(moderation, "the fee for the introduction reported is returned", false);
+  });
+
+  it("are pointed to in the terms, with one example, in the line he reads before answering", () => {
+    const answering = screenWords("src/app/(app)/answer/[questionId]/page.tsx");
+    expectSaid(answering, "refunded in the cases listed in <Link href=\"/legal/terms\" className=\"link\"> the terms </Link>");
+    expectSaid(answering, ", for example if they send nothing within {REFUND_IF_SILENT_DAYS} days of your yes.");
+    expectSaid(answering, "refunded if they do not write to you within", false);
+  });
+
+  it("are pointed to in the terms, with one example, in the line she reads before introducing herself", () => {
+    const introducing = introductionRuleSentence(0, MAX_INTRODUCTIONS_PER_QUESTION);
+    expect(introducing).toContain(
+      `and gets it back in the cases listed in the terms, for example if you send nothing within ${REFUND_IF_SILENT_DAYS} days of their yes.`,
+    );
+  });
+
+  it("leave the page the words that name the terms in her line, so that it can link to them as his line does", () => {
+    // Nothing else on her signed-in screens leads to the terms, so a line that sends her there has to be a way there.
+    const parts = introductionRuleParts(0, MAX_INTRODUCTIONS_PER_QUESTION);
+    expect(parts.terms).toBe("the terms");
+    expect(parts.before.endsWith("in the cases listed in ")).toBe(true);
+    expect(`${parts.before}${parts.terms}${parts.after}`).toBe(introductionRuleSentence(0, MAX_INTRODUCTIONS_PER_QUESTION));
+    // Once the limit is reached the line is about the limit alone and names no terms.
+    const atLimit = introductionRuleParts(MAX_INTRODUCTIONS_PER_QUESTION, MAX_INTRODUCTIONS_PER_QUESTION);
+    expect(atLimit.terms).toBeNull();
+    expect(`${atLimit.before}${atLimit.after}`).toBe(
+      introductionRuleSentence(MAX_INTRODUCTIONS_PER_QUESTION, MAX_INTRODUCTIONS_PER_QUESTION),
+    );
+  });
+
   it("list on the decisions page every case the terms list", () => {
     const price = DECISIONS.find((decision) => decision.id === "price-at-his-yes")?.decision ?? "";
+    // Both clocks run from his yes, so each case that counts time says so.
     const cases = [
-      `writes nothing for ${REFUND_IF_SILENT_DAYS} days`,
+      `writes nothing for ${REFUND_IF_SILENT_DAYS} days after his yes`,
       "ends it without writing",
-      `within ${REFUND_IF_WITHDRAWN_HOURS} hours`,
+      `within ${REFUND_IF_WITHDRAWN_HOURS} hours of it`,
       "deletes her account or is removed",
-      "his report about her is upheld",
+      "his report about her is upheld or unreviewed when she deletes her account",
     ];
     for (const words of cases) expect(price).toContain(words);
     // One case for each bullet of the terms' list, so a case added there has to be added here too.
     const terms = TERMS_DOC.sections.find((section) => section.heading === "Refunds");
     expect(terms?.bullets).toHaveLength(cases.length);
+  });
+
+  it("say on the terms that a report still waiting when the asker deletes their account returns the fee", () => {
+    // Upholding it would return the fee, but the introduction goes with her account and the review could no
+    // longer find the fee, so deleting the account returns it then (deleteMyAccount in src/server/account.ts).
+    const bullets = TERMS_DOC.sections.find((section) => section.heading === "Refunds")?.bullets ?? [];
+    expect(bullets).toContain(
+      "A report you made about the asker in that introduction is upheld, or is still waiting for review when they delete their account.",
+    );
+  });
+
+  it("say on the terms that after his own early ending only a report of his can return the fee", () => {
+    // From the day of silence on, the silence case returns it whoever ends the introduction, so only an ending before then is narrowed.
+    const refunds = TERMS_DOC.sections.find((section) => section.heading === "Refunds");
+    const ownEnding = (refunds?.paragraphs ?? [])
+      .flatMap(sentencesOf)
+      .filter((sentence) => sentence.includes("end the introduction yourself"));
+    expect(ownEnding).toHaveLength(1);
+    expect(ownEnding[0]).toContain(`before ${REFUND_IF_SILENT_DAYS} days have passed since your yes`);
+    expect(ownEnding[0]).toContain("only a report you made about the asker in it can still return the fee");
   });
 
   it("never promise a fee back for an upheld report without saying it must be the payer's report", () => {
@@ -458,6 +539,77 @@ describe("refunds, wherever a page states them", () => {
     );
     expect(aboutUpheldReports.length).toBeGreaterThanOrEqual(4);
     for (const sentence of aboutUpheldReports) expect(sentence).toMatch(/\b(your report|his report|you made|paid)\b/);
+  });
+});
+
+describe("blocking, wherever a page states where it is", () => {
+  const blocking = () => SAFETY_DOC.sections.find((section) => section.heading === "Blocking, reporting and withdrawing");
+
+  it("never promises a block beside an answer to someone whose question you answered and who has not been named to you", () => {
+    const text = (blocking()?.paragraphs ?? []).join("\n");
+    // The writer of an answer acts on his own answer there, not on the person (blockByAnswer, src/server/safety.ts).
+    expect(text).not.toMatch(/Block: on every profile, answer and conversation/);
+    expect(text).toMatch(/not introduced themselves to you[^.]*cannot block them/);
+    expect(text).toMatch(/introduction that ended before you replied[^.]*report/);
+  });
+
+  it("says what Seen by offers instead, in the words its button uses", () => {
+    const text = (blocking()?.paragraphs ?? []).join("\n");
+    expect(text).toMatch(/Seen by[^.]*stop showing your profile/);
+    expect(text).toContain("That is not a block: a question they ask later can still reach you.");
+  });
+});
+
+/** Every source file under src/, tests left out, with its path from the project's folder in forward slashes. */
+function sourceFiles(): { file: string; source: string }[] {
+  const found: { file: string; source: string }[] = [];
+  const visit = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(full);
+      else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+        found.push({ file: path.relative(ROOT, full).split(path.sep).join("/"), source: readFileSync(full, "utf8") });
+      }
+    }
+  };
+  visit(path.join(ROOT, "src"));
+  return found;
+}
+
+/** The words of a comment as one line, without the stars that open each of its lines. */
+function commentWords(comment: string): string {
+  return comment.replace(/\n\s*\*(?!\/) ?/g, " ").replace(/\s+/g, " ");
+}
+
+describe("the event log, wherever its uses are stated", () => {
+  it("names above the events table every file that reads the log, and no other, so that nobody stops writing a line that is read", () => {
+    // A read selects from the table or joins it. Writing a line (insert) and the demo's clean-up (delete) are not reads.
+    const readers = sourceFiles()
+      .filter(({ source }) => /\.(?:from|innerJoin|leftJoin|rightJoin|fullJoin)\(\s*events\b|\.query\.events\b/.test(source))
+      .map(({ file }) => file)
+      .sort();
+    expect(readers.length).toBeGreaterThan(0);
+    const schema = readFileSync(path.join(ROOT, "src/db/schema.ts"), "utf8");
+    const comment = commentWords(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\s*export const events = pgTable/.exec(schema)?.[1] ?? "");
+    const named = [...new Set([...comment.matchAll(/src\/[\w()[\]./-]+?\.tsx?\b/g)].map((match) => match[0]))]
+      .filter((file) => !/\.test\.tsx?$/.test(file))
+      .sort();
+    expect(named).toEqual(readers);
+  });
+
+  it("are left to that list where a line is written, so that the two cannot disagree", () => {
+    const notices = readFileSync(path.join(ROOT, "src/server/notices.ts"), "utf8");
+    const comment = commentWords(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\s*export async function recordEvent/.exec(notices)?.[1] ?? "");
+    expectSaid(comment, "the events table in src/db/schema.ts lists them with their readers");
+    expectSaid(comment, "the rest are only kept", false);
+  });
+
+  it("are stated on the privacy page, the reading of reports included", () => {
+    const log = passagesOf(PRIVACY_DOC).find((passage) => passage.startsWith("A plain log of things that happened"));
+    expect(log).toContain("shows how far you have got in joining");
+    expect(log).toContain("judge each question by the choices you had");
+    expect(log).toContain("It also notes whether a report hid a profile at once");
+    expect(log).toContain("if you could not be seen during their time to reply, they are not locked out");
   });
 });
 
@@ -502,7 +654,13 @@ describe("house style", () => {
     }
   });
 
-  it("finds all nine content files, so that the two checks above are not passing on nothing", () => {
+  it("never borrows the date the pages were last changed as the date of a finding, so that moving it cannot change a fact", () => {
+    // Built in two pieces for the same reason: this file is checked too.
+    const borrowed = "$" + "{DOCS_UPDATED}";
+    for (const file of contentFiles()) expect(file.source.includes(borrowed), file.name).toBe(false);
+  });
+
+  it("finds all nine content files, so that the checks above are not passing on nothing", () => {
     expect(contentFiles().map((file) => file.name)).toEqual([
       "community-rules.ts",
       "elitmus-data.ts",

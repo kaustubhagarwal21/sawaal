@@ -13,6 +13,7 @@ import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestio
 import { createTestDb } from "../../test/test-db";
 import { chargeIntroductionFee, feeFor, ordersFor, settleRefunds } from "./payments";
 import { REFUND_REASONS } from "./refunds";
+import { blockMember } from "./safety";
 
 /**
  * A new asker introduces herself to `answererId`. Each introduction needs its
@@ -271,6 +272,70 @@ describe("the refund when no reply comes", () => {
       });
     },
   );
+
+  it.each([
+    ["closed it", null],
+    ["blocked her", "blocked"],
+  ] as const)(
+    `returns the fee when he %s ${REFUND_IF_SILENT_DAYS} days or more after his yes with no word from her, before the job ran`,
+    async (_, endReason) => {
+      const { db, rohit, introduction } = await paidAndOpen();
+      // As closeIntroduction and blockMember write it when he ends it himself.
+      await db
+        .update(introductions)
+        .set({ status: "closed", endedAt: addDays(NOW, REFUND_IF_SILENT_DAYS), endedBy: rohit.id, endReason })
+        .where(eq(introductions.id, introduction.id));
+      const jobRuns = addDays(NOW, REFUND_IF_SILENT_DAYS + 3);
+
+      expect(await settleRefunds(db, jobRuns)).toBe(1);
+      const [order] = await db.select().from(orders);
+      expect(order).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.silentForDays });
+      expect(order.refundedAt?.getTime()).toBe(jobRuns.getTime());
+      expect(await settleRefunds(db, addDays(jobRuns, 1))).toBe(0);
+    },
+  );
+
+  it("returns the fee once when he blocks her after those days, whether the block or a later run pays it", async () => {
+    const { db, rohit, asker } = await paidAndOpen();
+    expect((await blockMember(db, rohit.id, asker.id, addDays(NOW, REFUND_IF_SILENT_DAYS + 1))).ok).toBe(true);
+
+    await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 2));
+    expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 3))).toBe(0);
+    expect((await db.select().from(orders))[0]).toMatchObject({
+      status: "refunded",
+      refundReason: REFUND_REASONS.silentForDays,
+    });
+    const refundNotices = await db.select().from(outbox).where(eq(outbox.toUserId, rohit.id));
+    expect(refundNotices.filter((notice) => notice.subject.includes("refunded"))).toHaveLength(1);
+  });
+
+  it("leaves alone a conversation he ended a moment before those days were up", async () => {
+    const { db, rohit, introduction } = await paidAndOpen();
+    await db
+      .update(introductions)
+      .set({ status: "closed", endedAt: addHours(addDays(NOW, REFUND_IF_SILENT_DAYS), -1), endedBy: rohit.id })
+      .where(eq(introductions.id, introduction.id));
+
+    expect(await settleRefunds(db, addDays(NOW, 60))).toBe(0);
+    expect((await db.select().from(orders))[0].status).toBe("paid");
+  });
+
+  it("keeps the fee when he ended it after those days but she had written since his yes", async () => {
+    const { db, rohit, asker, introduction } = await paidAndOpen();
+    await db.insert(messages).values({
+      introductionId: introduction.id,
+      senderId: asker.id,
+      body: "Hello.",
+      createdAt: addDays(NOW, 3),
+    });
+    await db
+      .update(introductions)
+      .set({ status: "closed", endedAt: addDays(NOW, REFUND_IF_SILENT_DAYS + 1), endedBy: rohit.id })
+      .where(eq(introductions.id, introduction.id));
+
+    expect(await settleRefunds(db, addDays(NOW, REFUND_IF_SILENT_DAYS + 2))).toBe(0);
+    expect((await db.select().from(orders))[0].status).toBe("paid");
+  });
 
   it("keeps the fee when she wrote after his yes and then closed the conversation", async () => {
     const { db, asker, introduction } = await paidAndOpen();

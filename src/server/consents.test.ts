@@ -2,7 +2,7 @@ import { asc, eq } from "drizzle-orm";
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import type { Db } from "@/db";
-import { consents, members, users } from "@/db/schema";
+import { consents, events, members, users } from "@/db/schema";
 import { addDays } from "@/lib/time";
 
 import { NOW, makeAnswerer, makeAsker } from "../../test/factories";
@@ -219,6 +219,25 @@ describe("withdrawing a consent", () => {
 
     const [row] = await db.select().from(members).where(eq(members.userId, rohit.id));
     expect(row).toMatchObject({ college: null, showCollege: false, hideFromCollege: false, status: "active" });
+  });
+
+  it("records the college choices it replaced for a member who has joined, and nothing for anyone still joining", async () => {
+    const db = await testDb();
+    const joined = await makeAnswerer(db, { college: "BMS College of Engineering", hideFromCollege: true });
+    const joining = await makeAnswerer(db, { college: "BMS College of Engineering", status: "onboarding" });
+    const noProfile = await makeAccount(db, "new@example.com");
+
+    await withdrawConsent(db, joined.id, "import:college", NOW);
+    await withdrawConsent(db, joining.id, "import:college", NOW);
+    await withdrawConsent(db, noProfile.id, "import:college", NOW);
+    // Only the college is one of the choices that keep people apart.
+    await withdrawConsent(db, joined.id, "email:product_news", NOW);
+
+    const recorded = await db.select().from(events);
+    expect(recorded.map((row) => [row.type, row.userId])).toEqual([["privacy_choices_set", joined.id]]);
+    // Still joining, the college goes all the same.
+    const [row] = await db.select().from(members).where(eq(members.userId, joining.id));
+    expect(row.college).toBeNull();
   });
 
   it("dates a pause it causes, as any pause is dated", async () => {

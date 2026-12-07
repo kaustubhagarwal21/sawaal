@@ -26,6 +26,7 @@ import { FOLLOWUP_PRESETS, findCard } from "@/content/question-cards";
 import { ageFrom } from "@/lib/age";
 import { defaultAgeRange, isEligible, type PersonFacts } from "@/lib/eligibility";
 import { findContactDetails } from "@/lib/text-checks";
+import { REFUND_REASONS } from "@/server/refunds";
 
 import { ANSWER_BANK, type BankAnswer } from "./answer-bank";
 import { generateCity } from "./generate-city";
@@ -81,6 +82,21 @@ const MEMBERS = membersOf(
 );
 const CITY = { members: MEMBERS, epoch: EPOCH, seed: SEED, steps: STEPS };
 const WORLD = simulateCity(CITY);
+
+/**
+ * The same city run on for longer. In its first four weeks most yeses are
+ * free (a first introduction, or a waiver), so too few fees are paid for a
+ * refund to fall due. By sixty days there are refunds to check, and by a
+ * hundred there is at least one of each kind the simulation makes; the rarest
+ * is her withdrawing within REFUND_IF_WITHDRAWN_HOURS of his yes after she
+ * has written. Built once, and only by the tests that need it.
+ */
+const LONGER_STEPS = 200;
+let longer: WorldRows | undefined;
+function longerWorld(): WorldRows {
+  longer ??= simulateCity({ ...CITY, steps: LONGER_STEPS });
+  return longer;
+}
 
 // ------------------------------------------------------------------ lookups
 
@@ -675,18 +691,23 @@ describe("the product's rules, over every row", () => {
     expect(share(replied.length, opened.length)).toBeLessThan(0.97);
   });
 
-  it("a paid fee goes back when she never replies, even if she ended it herself, or when she withdraws within a day of his yes", () => {
-    const silenceReason = `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`;
-    const withdrawalReason = `The introduction was withdrawn within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`;
+  /**
+   * Every order of a run checked against the refund rules: when it was
+   * refunded, and with the words the server would have used.
+   */
+  function refundOffenders(world: WorldRows, end: number): string[] {
+    const introductions = new Map(world.introductions.map((introduction) => [introduction.id, introduction]));
+    const conversations = groupBy(world.messages, (message) => message.introductionId);
+    // Her opening line is the first message; what she writes after his yes follows it.
+    const herWordsAfterYes = (introduction: IntroductionRow) =>
+      (conversations.get(introduction.id) ?? []).slice(1).filter((message) => message.senderId === introduction.askerId);
     const offenders: string[] = [];
-    for (const order of WORLD.orders) {
-      const introduction = introductionById.get(order.introductionId ?? "");
+    for (const order of world.orders) {
+      const introduction = introductions.get(order.introductionId ?? "");
       if (!introduction) continue;
       const yes = t(introduction.respondedAt);
       const silentUntil = yes + REFUND_IF_SILENT_DAYS * DAY;
-      const sheReplied = messagesAfterYes(introduction).some(
-        (message) => message.senderId === introduction.askerId && t(message.createdAt) <= silentUntil,
-      );
+      const sheReplied = herWordsAfterYes(introduction).some((message) => t(message.createdAt) <= silentUntil);
       const stillOpenThen = introduction.endedAt === null || t(introduction.endedAt) > silentUntil;
       // Ending it herself, by withdrawing or closing, is not a reply.
       const endedByHer =
@@ -694,22 +715,47 @@ describe("the product's rules, over every row", () => {
         introduction.endedBy === introduction.askerId;
       const withdrawnSoon =
         introduction.status === "withdrawn" && t(introduction.endedAt) - yes <= REFUND_IF_WITHDRAWN_HOURS * HOUR;
-      const owedForSilence = !sheReplied && (stillOpenThen || endedByHer) && silentUntil <= END;
+      const owedForSilence = !sheReplied && (stillOpenThen || endedByHer) && silentUntil <= end;
 
       if (withdrawnSoon) {
-        if (order.status !== "refunded" || t(order.refundedAt) !== t(introduction.endedAt) || order.refundReason !== withdrawalReason) {
-          offenders.push(`order ${order.id}: not refunded at her early withdrawal`);
+        // The reason refundWhenAskerEnds gives: no word from her since his yes comes before the hours.
+        const reason =
+          herWordsAfterYes(introduction).length > 0 ? REFUND_REASONS.endedSoon : REFUND_REASONS.endedWithoutReply;
+        if (order.status !== "refunded" || t(order.refundedAt) !== t(introduction.endedAt) || order.refundReason !== reason) {
+          offenders.push(`order ${order.id}: not refunded at her early withdrawal, in the server's words`);
         }
       } else if (owedForSilence) {
-        if (order.status !== "refunded" || t(order.refundedAt) !== silentUntil || order.refundReason !== silenceReason) {
-          offenders.push(`order ${order.id}: not refunded after her silence`);
+        // The reason settleRefunds gives: the silence while it is open, an ending without a reply once she has ended it.
+        const reason = stillOpenThen ? REFUND_REASONS.silentForDays : REFUND_REASONS.endedWithoutReply;
+        if (order.status !== "refunded" || t(order.refundedAt) !== silentUntil || order.refundReason !== reason) {
+          offenders.push(`order ${order.id}: not refunded after her silence, in the server's words`);
         }
       } else if (order.status !== "paid" || order.refundedAt !== null || order.refundReason !== null) {
         offenders.push(`order ${order.id}: refunded without a reason to be`);
       }
       if (order.refundedAt !== null && t(order.refundedAt) <= t(order.createdAt)) offenders.push(`order ${order.id}: refunded before it was paid`);
     }
-    expectNone(offenders);
+    return offenders;
+  }
+
+  it("a paid fee goes back when she never replies, even if she ended it herself, or when she withdraws within a day of his yes", () => {
+    expectNone([...refundOffenders(WORLD, END), ...refundOffenders(longerWorld(), endOfStep(EPOCH, LONGER_STEPS).getTime())]);
+  });
+
+  it("gives every refund one of the server's own reasons, which never say how the introduction ended", () => {
+    const serverReasons: string[] = Object.values(REFUND_REASONS);
+    const refunded = [...WORLD.orders, ...longerWorld().orders].filter((order) => order.status === "refunded");
+    // The longer run has refunds of all three kinds the simulation makes, so the words of none of them, and the
+    // choice between them, can change without a test above or below noticing.
+    const given = new Set(refunded.map((order) => order.refundReason));
+    for (const reason of [REFUND_REASONS.endedWithoutReply, REFUND_REASONS.endedSoon, REFUND_REASONS.silentForDays]) {
+      expect(given.has(reason), `no refund in these words: ${reason}`).toBe(true);
+    }
+    expectNone(
+      refunded
+        .filter((order) => !serverReasons.includes(order.refundReason ?? ""))
+        .map((order) => `order ${order.id}: "${order.refundReason}"`),
+    );
   });
 
   it("only conversations long enough for the safety card, and four days old, say we met", () => {

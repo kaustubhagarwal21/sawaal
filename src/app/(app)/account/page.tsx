@@ -13,8 +13,9 @@ import type { MemberStatus } from "@/config/options";
 import { EMPLOYER_MAX_CHARS } from "@/config/rules";
 import { listInWords } from "@/lib/stub";
 import { signOutAction } from "@/server/auth/actions";
-import { avoidListSize } from "@/server/avoid";
+import { avoidListSize, questionTheListGuards } from "@/server/avoid";
 import { currentConsents, requiredItemsFor } from "@/server/consents";
+import { isAcceptingAnswers } from "@/server/eligibility";
 import { getOwnProfile, type OwnProfile } from "@/server/members";
 import { feeFor, ordersFor, type Fee, type OrderLine } from "@/server/payments";
 
@@ -22,6 +23,8 @@ import {
   ERASED,
   STAYS,
   addressCount,
+  clearingRules,
+  clearingWaits,
   consentLines,
   feeRule,
   feeStanding,
@@ -83,15 +86,24 @@ async function Account() {
   const { db, user, member, now } = await accountContext();
   if (!member || member.status === "onboarding") return <NotJoinedYet />;
 
-  const [profile, avoidCount, consents, orders] = await Promise.all([
+  const [profile, avoidCount, consents, orders, guarded] = await Promise.all([
     getOwnProfile(db, user.id, now),
     avoidListSize(db, user.id),
     currentConsents(db, user.id),
     ordersFor(db, user.id),
+    questionTheListGuards(db, user.id, now),
   ]);
   if (!profile) return <NotJoinedYet />;
   // Only someone who answers can ever be asked to pay.
   const fee = profile.canAnswer ? await feeFor(db, user.id, now) : null;
+  // The question page offers closing only while the question is still taking answers.
+  const waits = guarded
+    ? {
+        until: guarded.until,
+        closable: isAcceptingAnswers({ status: "open", openedAt: guarded.openedAt }, guarded.answers, now),
+        questionId: guarded.questionId,
+      }
+    : null;
 
   const consentList = consentLines(consents, {
     verification: profile.verification,
@@ -107,7 +119,7 @@ async function Account() {
         <div className="divide-y divide-rule">
           <ThisAccount profile={profile} />
           <NeverSee profile={profile} />
-          <AvoidList count={avoidCount} />
+          <AvoidList count={avoidCount} waits={waits} roles={profile} />
           <Consents lines={consentList} />
           <Pausing profile={profile} missing={missingForResume(consentList)} />
           <Payments orders={orders} fee={fee} canAnswer={profile.canAnswer} />
@@ -247,7 +259,7 @@ function NeverSee({ profile }: { profile: OwnProfile }) {
               hint={
                 profile.college
                   ? `${profile.college}, in any year.`
-                  : "You did not bring a college across, so this has nothing to compare yet."
+                  : "No college is held for you, so this has nothing to compare."
               }
             >
               People from my college
@@ -290,7 +302,18 @@ function NeverSee({ profile }: { profile: OwnProfile }) {
   );
 }
 
-function AvoidList({ count }: { count: number }) {
+/** While the avoid list guards an open question of the member's own: until when, whether closing is offered, and where. */
+type ClearingWaits = { until: Date; closable: boolean; questionId: string };
+
+function AvoidList({
+  count,
+  waits,
+  roles,
+}: {
+  count: number;
+  waits: ClearingWaits | null;
+  roles: { canAsk: boolean; canAnswer: boolean };
+}) {
   return (
     <Section id="avoid-list" title={titleOf("avoid-list")}>
       <p>
@@ -326,19 +349,32 @@ function AvoidList({ count }: { count: number }) {
           Add to my list
         </SubmitButton>
       </ActionForm>
-      {count > 0 ? (
+      {count === 0 ? null : waits ? (
+        // Said before anything is pressed, in place of a button the server would refuse.
+        <div>
+          <p className="pencil">{clearingWaits(waits.until, waits.closable)}</p>
+          <Link href={`/question/${waits.questionId}`} className="link inline-flex min-h-11 items-center">
+            Your question
+          </Link>
+        </div>
+      ) : (
         <ConfirmFirst label="Clear my list" variant="quiet">
           <p className="pencil">
             All {addressCount(count)} will be removed at once. The list cannot be shown back, so any you still want
             would have to be typed again.
           </p>
+          {clearingRules(roles).map((rule) => (
+            <p key={rule} className="pencil">
+              {rule}
+            </p>
+          ))}
           <ActionForm action={clearAvoidListAction}>
             <SubmitButton variant="line" pendingLabel="Clearing">
               Clear the list
             </SubmitButton>
           </ActionForm>
         </ConfirmFirst>
-      ) : null}
+      )}
     </Section>
   );
 }
@@ -374,8 +410,8 @@ function ConsentRow({ line }: { line: ConsentLine }) {
       {offer ? (
         <ActionForm action={consentAction} className="mt-3">
           <input type="hidden" name="item" value={line.item} />
-          {/* Withdrawing a consent the profile depends on pauses it, so that takes one more tap. */}
-          {offer.choice === "withdraw" && line.binding ? (
+          {/* Withdrawing a consent the profile depends on pauses it, and a withdrawn college cannot be given again, so either takes one more tap. */}
+          {offer.choice === "withdraw" && line.confirmFirst ? (
             <ConfirmFirst label={offer.label}>
               <SubmitButton variant="line" name="choice" value="withdraw" pendingLabel="Withdrawing">
                 Yes, withdraw it

@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 
-import { and, desc, eq, inArray, ne, or } from "drizzle-orm";
+import { and, desc, eq, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
 import {
@@ -10,20 +10,22 @@ import {
   REPORT_ACTIONS,
   REPORT_CATEGORIES,
   REPORT_CATEGORY_LABELS,
+  type IntroductionStatus,
   type ReportAction,
   type ReportCategory,
   type ReportStatus,
 } from "@/config/options";
 import { GRIEVANCE_DAYS, REPORT_DETAILS_MAX_CHARS, TAKEDOWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
-import { answers, blocks, introductions, members, questions, reports, tombstones, users } from "@/db/schema";
+import { answers, blocks, events, introductions, members, questions, reports, tombstones, users } from "@/db/schema";
 import { isId } from "@/lib/ids";
 import { addDays, addHours } from "@/lib/time";
 
-import { liveIntroductionAt } from "./lapses";
+import { isLiveAt, liveIntroductionAt } from "./lapses";
 import { notify, recordEvent } from "./notices";
 import { REFUND_REASONS, refundIntroductionFee, refundWhenAskerEnds } from "./refunds";
 import { fail, type Result } from "./result";
+import { outOfHerHands } from "./visibility";
 
 /**
  * Blocking, reporting, and the founder's review of reports.
@@ -160,22 +162,195 @@ async function askerOfMyAnswer(db: Db, actorId: string, answerId: string): Promi
 }
 
 /**
- * Blocks the person who asked the question an answer of mine replies to.
+ * Whether an introduction she made through one of his answers has told him
+ * who she is: it is still going (waiting for his reply, or a conversation),
+ * or he replied to it (said yes or stepped back). It is the test that decides
+ * whether his list of introductions shows her name (`summarise` in
+ * introductions.ts), whichever of the two is out of view at the moment, and
+ * whether his data export does (`exportMyData` in account.ts). An
+ * introduction she withdrew, or that lapsed or was ended, before he replied
+ * leaves her nameless to him, as if she had never made it.
+ *
+ * Whatever he does through that answer against the person who asked rests on
+ * it: a block of the person (`blockByAnswer`), a report that hides her at once
+ * (`reportByAnswer`), which answer the menu on her profile page names
+ * (`myAnswerIntroducedBy` in introductions/lookups.ts), and whether "Stop
+ * showing my profile" changes nothing (`takeBackAnswer`). So none of them can
+ * act on someone his own screens have not named.
+ */
+export function introductionNamesHer(
+  introduction: { status: IntroductionStatus; createdAt: Date; respondedAt: Date | null },
+  now: Date,
+): boolean {
+  return isLiveAt(introduction, now) || introduction.respondedAt !== null;
+}
+
+/** The introduction she made through this answer, if any: one answer can lead to one introduction at most. */
+async function introductionThrough(db: Db, answerId: string) {
+  const [through] = await db
+    .select({
+      id: introductions.id,
+      status: introductions.status,
+      createdAt: introductions.createdAt,
+      respondedAt: introductions.respondedAt,
+    })
+    .from(introductions)
+    .where(eq(introductions.answerId, answerId))
+    .limit(1);
+  return through;
+}
+
+/**
+ * Whether Block, in a menu that names one of his answers, would block the
+ * person who asked: only once she has introduced herself through that very
+ * answer and it names her to him (`introductionNamesHer`). Otherwise he has
+ * not been told who she is, and pressing it takes the answer back instead
+ * (`blockByAnswer`), so a menu must not offer it as a block. False for an
+ * answer that is not his.
+ */
+export async function blockThroughAnswerNamesHer(db: Db, actorId: string, answerId: string, now: Date): Promise<boolean> {
+  if ((await askerOfMyAnswer(db, actorId, answerId)) === null) return false;
+  const through = await introductionThrough(db, answerId);
+  return through !== undefined && introductionNamesHer(through, now);
+}
+
+/**
+ * Takes one of his answers back, unless an introduction through it names her
+ * to him. Stored in the column that already means the answer has left her
+ * hands, `slotReturnedAt`: from then on it shows her nothing of him and
+ * nothing more can be done with it (`wasTakenBack`, src/lib/answer-return.ts).
+ * The slot it used stays used.
+ *
+ * Nothing is written for an answer already out of her hands (`outOfHerHands`):
+ * one taken back before, or an undecided one whose days are up, whether or not
+ * the job that returns slots (`returnUnreadSlots`) has marked it yet. Such an
+ * answer shows her nothing of him already. Marking an unmarked one here would
+ * also keep that job from giving its slot back and telling him that it was
+ * not read in time, which is what happened to it. His page may have been
+ * drawn a moment before its days were up, so this is reached; the result says
+ * that the answer was taken back, which is true of it too.
+ *
+ * The answer's row is held while this is decided, as every change to an
+ * answer holds it (answers.ts, and `introduce`, which holds it too). So an
+ * introduction through it, a keep, or the job that returns slots, arriving at
+ * the same moment, either lands first and is seen here, or waits and then
+ * finds the answer taken back.
+ *
+ * Returns "gone" when the answer no longer exists.
+ */
+async function takeBackUnlessNamed(db: Db, answerId: string, now: Date): Promise<"taken_back" | "names_her" | "gone"> {
+  return db.transaction(async (tx) => {
+    const [held] = await tx
+      .select({ decision: answers.decision, slotReturnedAt: answers.slotReturnedAt, createdAt: answers.createdAt })
+      .from(answers)
+      .where(eq(answers.id, answerId))
+      .for("update");
+    if (!held) return "gone";
+    const through = await introductionThrough(tx, answerId);
+    if (through !== undefined && introductionNamesHer(through, now)) return "names_her";
+    if (!outOfHerHands(held, now)) {
+      await tx.update(answers).set({ slotReturnedAt: now }).where(eq(answers.id, answerId));
+    }
+    return "taken_back";
+  });
+}
+
+/** What pressing it did: blocked the person who asked, or took his answer back. */
+export type BlockByAnswerOutcome = "blocked" | "taken_back";
+
+/**
+ * Block, pressed by the writer of an answer in the menu that names it (on the
+ * page of an introduction made through it, or on the profile page of the
+ * person who made it), against the person who asked the question it replies
+ * to.
  *
  * An answerer must never hold the asker's id, so he names his own answer and
- * the server works out who asked. The result says nothing about her: the same
- * shape as `blockMember`, and the same refusal for an answer that is not his
- * as for one that does not exist.
+ * the server works out who asked. What happens depends on whether he has been
+ * told who she is, and on nothing else:
+ *
+ *   - She introduced herself through this very answer and it names her to him
+ *     (`introductionNamesHer`): he knows who she is, and she is blocked, as
+ *     `blockMember` blocks anyone.
+ *   - Otherwise he does not know who she is, so he cannot act on the person:
+ *     he acts on his own answer and takes it back (`takeBackUnlessNamed`), as
+ *     "Stop showing my profile" on his Seen-by list does (`takeBackAnswer`).
+ *     No block is written, and nothing that exists through any other answer
+ *     (an introduction, a conversation, a line of his Seen-by list) is
+ *     touched. If a block of the person were written here, and the person who
+ *     asked were someone he knows by name through another question, that
+ *     conversation would end at that moment and he would learn who asked:
+ *     any of his answers could be used as such a probe.
+ *
+ * Taking an answer back is not a block of the person: a question she asks
+ * later can still reach him. That is the price of his not knowing who she is.
+ *
+ * The result says nothing about her: which of the two happened depends only
+ * on his own answer, and an answer that is not his is refused exactly like
+ * one that does not exist.
  */
 export async function blockByAnswer(
   db: Db,
   actorId: string,
   answerId: string,
   now: Date,
-): Promise<Result<{ introductionsEnded: number }, BlockError>> {
+): Promise<Result<{ outcome: BlockByAnswerOutcome; introductionsEnded: number }, BlockError>> {
   const askerId = await askerOfMyAnswer(db, actorId, answerId);
   if (askerId === null) return fail("not_found", ANSWER_NOT_FOUND);
-  return blockMember(db, actorId, askerId, now);
+
+  const takenBack = await takeBackUnlessNamed(db, answerId, now);
+  if (takenBack === "gone") return fail("not_found", ANSWER_NOT_FOUND);
+  if (takenBack === "taken_back") return { ok: true, outcome: "taken_back", introductionsEnded: 0 };
+
+  const blocked = await blockMember(db, actorId, askerId, now);
+  if (!blocked.ok) return blocked;
+  return { ok: true, outcome: "blocked", introductionsEnded: blocked.introductionsEnded };
+}
+
+export type TakeBackError = "not_found" | "introduced";
+
+/**
+ * Why "Stop showing my profile" changed nothing. The words depend only on his
+ * own answer, and his list of introductions already names the person, so they
+ * tell him nothing new about who asked.
+ */
+const INTRODUCED_THROUGH_IT =
+  "They have introduced themselves to you through this answer since you opened this page, so nothing was changed. " +
+  "You will find them in your introductions.";
+
+/**
+ * "Stop showing my profile to this person", pressed on the Seen-by line of
+ * someone whose question he answered and who had not introduced herself when
+ * his list was drawn. It takes his answer back (`takeBackUnlessNamed`) and
+ * does nothing else: no block is written, and nothing that exists through any
+ * other answer is touched, as with Block for such an answer (`blockByAnswer`).
+ *
+ * It differs from Block in one case: an introduction through that answer
+ * names her to him by the moment he presses (she introduced herself after the
+ * list was drawn, and the page can stay open for hours). Block would then
+ * block her. This button says beforehand that it is not a block, and a block
+ * would end every introduction between the two of them, a paid conversation
+ * through another question included. Nor may the answer be taken back from
+ * under an introduction that is going. So nothing changes, and he is told that
+ * they introduced themselves and where to find them: what to do next is his
+ * to choose from his introductions, which now name her.
+ *
+ * Whether it refuses depends only on his own answer and on what his own list
+ * of introductions shows him (`introductionNamesHer`), so neither the result
+ * nor its words say anything about who asked. An answer that is not his is
+ * refused exactly like one that does not exist.
+ */
+export async function takeBackAnswer(
+  db: Db,
+  actorId: string,
+  answerId: string,
+  now: Date,
+): Promise<Result<object, TakeBackError>> {
+  if ((await askerOfMyAnswer(db, actorId, answerId)) === null) return fail("not_found", ANSWER_NOT_FOUND);
+
+  const takenBack = await takeBackUnlessNamed(db, answerId, now);
+  if (takenBack === "gone") return fail("not_found", ANSWER_NOT_FOUND);
+  if (takenBack === "names_her") return fail("introduced", INTRODUCED_THROUGH_IT);
+  return { ok: true };
 }
 
 // --------------------------------------------------------------- reporting
@@ -243,14 +418,60 @@ export async function reportMember(
   return fileReport(db, reporterId, input, { mayHideAtOnce: true }, now);
 }
 
+/** The event every report writes when it is filed, saying among other things whether it hid its subject. */
+const REPORT_FILED = "report_filed";
+
+/**
+ * Joins a report to the event filed with it, when that event says the report
+ * hid its subject at once.
+ *
+ * Whether a report hid someone has no column of its own, but it is written
+ * down, in the same transaction as the report and the hide, in the event that
+ * records the report. Reading it back from there is exact: the reporter's
+ * standing, the once-per-person rule and the route the report came by are
+ * all counted as they were at that moment.
+ */
+function eventSaysItHidAtOnce() {
+  return and(
+    eq(events.type, REPORT_FILED),
+    sql`${events.meta} ->> 'reportId' = ${reports.id}::text`,
+    sql`${events.meta} ->> 'hiddenNow' = 'true'`,
+  );
+}
+
+/**
+ * Whether a report that hid this member at once is still waiting for review.
+ * While one is, the profile stays hidden. A waiting report that never hid
+ * anyone (a second complaint from the same reporter, one made while its
+ * reporter was paused, one made through an answer by a writer who has not
+ * been told who asked) keeps nobody hidden: if it did, it would hide on the
+ * reporter's word after all, only later.
+ */
+export async function hiddenByAWaitingReport(tx: Db, subjectId: string): Promise<boolean> {
+  const waiting = await tx
+    .select({ id: reports.id })
+    .from(reports)
+    .innerJoin(events, eventSaysItHidAtOnce())
+    .where(and(eq(reports.subjectId, subjectId), ne(reports.status, "resolved")))
+    .limit(1);
+  return waiting.length > 0;
+}
+
 /**
  * Whether a report may hide its subject on the reporter's word alone, before
  * a person has looked. Hiding first is there to meet a two-hour legal clock,
  * not to hand anyone a switch: so only a member in good standing (active and
  * not hidden themselves) can trigger it, and only once for any one person.
- * A second complaint by the same reporter about the same person is still
- * filed and reviewed, but hides nothing; nor does any complaint from someone
- * paused, suspended or hidden.
+ * Once a report of theirs has hidden someone, a later complaint by the same
+ * reporter about the same person is still filed and reviewed, but hides
+ * nothing; nor does any complaint from someone paused, suspended or hidden.
+ *
+ * Only a report that itself hid her uses up that once. One that hid nothing
+ * (an ordinary complaint, one made while the reporter was paused, one made
+ * through an answer by a writer who has not been told who asked) does not.
+ * If a report through such an answer counted, a later report about someone
+ * he knows by name would hide her, and say so, exactly when the earlier one
+ * was not about her, which would tell him who asked.
  */
 async function mayHideOnTheirWord(tx: Db, reporterId: string, subjectId: string): Promise<boolean> {
   const [reporter] = await tx
@@ -259,12 +480,27 @@ async function mayHideOnTheirWord(tx: Db, reporterId: string, subjectId: string)
     .where(eq(members.userId, reporterId))
     .limit(1);
   if (!reporter || reporter.status !== "active" || reporter.hidden) return false;
-  const earlier = await tx
+  const hidHerBefore = await tx
     .select({ id: reports.id })
     .from(reports)
+    .innerJoin(events, eventSaysItHidAtOnce())
     .where(and(eq(reports.reporterId, reporterId), eq(reports.subjectId, subjectId)))
     .limit(1);
-  return earlier.length === 0;
+  return hidHerBefore.length === 0;
+}
+
+/**
+ * The value for `lastOutOfViewAt` in a write that takes a member out of view
+ * (a hide, a suspension): now, if she was in view until this moment, and
+ * otherwise the moment already stored. The column means the last moment she
+ * went out of view, and a lapse of an introduction she made is judged by it
+ * (`lapseLocksOut`): a second hide, or a suspension while she is hidden or
+ * paused, is not such a moment, and dating it would make her look in view
+ * until then. In an UPDATE every column named here still holds the value it
+ * had before the write, so the test reads her standing as it was.
+ */
+function wentOutOfViewAt(now: Date) {
+  return sql`case when ${members.status} = 'active' and not ${members.hiddenPendingReview} then ${now.toISOString()}::timestamptz else ${members.lastOutOfViewAt} end`;
 }
 
 /**
@@ -338,15 +574,21 @@ async function fileReport(
     if (hiddenNow) {
       await tx
         .update(members)
-        .set({ hiddenPendingReview: true, lastOutOfViewAt: now })
+        .set({ hiddenPendingReview: true, lastOutOfViewAt: wentOutOfViewAt(now) })
         .where(eq(members.userId, subjectId));
     }
+    // Recorded in the same step too: the event is where later reports and
+    // reviews read whether this one hid its subject (`eventSaysItHidAtOnce`).
+    await recordEvent(tx, {
+      type: REPORT_FILED,
+      userId: reporterId,
+      meta: { reportId: report.id, category, hiddenNow },
+      now,
+    });
     return { reportId: report.id, hiddenNow };
   });
-  const { reportId, hiddenNow } = outcome;
 
-  await recordEvent(db, { type: "report_filed", userId: reporterId, meta: { reportId, category, hiddenNow }, now });
-  return { ok: true, reportId, hiddenNow };
+  return { ok: true, ...outcome };
 }
 
 /**
@@ -362,15 +604,28 @@ export type ReportByAnswerInput = Omit<ReportInput, "subjectId" | "introductionI
  * who asked: the result has the shape of `reportMember`'s, and an answer that
  * is not his is refused exactly like one that does not exist.
  *
- * If she has never introduced herself to him, he has seen nothing of her but
- * her question, so nothing she did can call for hiding her before a person
- * has looked. The report is filed for review and nothing is hidden: otherwise
- * anyone could take an asker's profile and question down by answering it,
- * and watch the question vanish to learn that it worked.
+ * Hiding her at once is allowed only when his own screens name her through
+ * this very answer: while the introduction she made through it is still
+ * going (waiting for his reply, or a conversation), or once he has replied
+ * to it (said yes or stepped back). Then he already knows who she is, and
+ * hiding her tells him nothing new. It is the test that decides whether his
+ * list of introductions shows her name (`introductionNamesHer`), and the one
+ * a block through an answer uses.
+ *
+ * Otherwise the report is filed for review, whatever its kind, and he is told
+ * only that it was sent. Through an answer with no introduction he has seen
+ * nothing of her but her question; an introduction she withdrew, or that
+ * lapsed or was ended, before he replied leaves her nameless to him, as if
+ * she had never made it. Nothing she did can then call for hiding her before
+ * a person has looked, and hiding her would tell him who asked: anywhere he
+ * knows her by name she would go dark at that moment. It would also let
+ * anyone take an asker's profile and question down by answering it. An
+ * introduction between the two through some other answer makes no
+ * difference, for the same reason.
  *
  * The introduction the report is about is the one made through this answer,
- * if there is one, found here rather than taken from the form. Carrying it
- * means an upheld report can return the fee he paid for it.
+ * if there is one, in whatever state, found here rather than taken from the
+ * form. Carrying it means an upheld report can return the fee he paid for it.
  */
 export async function reportByAnswer(
   db: Db,
@@ -382,22 +637,14 @@ export async function reportByAnswer(
   const askerId = await askerOfMyAnswer(db, actorId, answerId);
   if (askerId === null) return fail("not_found", ANSWER_NOT_FOUND);
 
-  const throughThisAnswer = await db
-    .select({ id: introductions.id })
-    .from(introductions)
-    .where(eq(introductions.answerId, answerId))
-    .limit(1);
-  const introduced = await db
-    .select({ id: introductions.id })
-    .from(introductions)
-    .where(introductionBetween(actorId, askerId))
-    .limit(1);
+  const throughThisAnswer = await introductionThrough(db, answerId);
+  const namesHer = throughThisAnswer !== undefined && introductionNamesHer(throughThisAnswer, now);
 
   return fileReport(
     db,
     actorId,
-    { ...input, subjectId: askerId, introductionId: throughThisAnswer[0]?.id ?? null },
-    { mayHideAtOnce: introduced.length > 0 },
+    { ...input, subjectId: askerId, introductionId: throughThisAnswer?.id ?? null },
+    { mayHideAtOnce: namesHer },
     now,
   );
 }
@@ -560,7 +807,10 @@ export async function resolveReport(
           ),
         )
         .for("update");
-      await tx.update(members).set({ status: "suspended", lastOutOfViewAt: now }).where(eq(members.userId, subjectId));
+      await tx
+        .update(members)
+        .set({ status: "suspended", lastOutOfViewAt: wentOutOfViewAt(now) })
+        .where(eq(members.userId, subjectId));
       for (const introduction of live) {
         // Ended by neither of the two people, so `endedBy` stays empty.
         await tx
@@ -575,25 +825,18 @@ export async function resolveReport(
     }
 
     // This review is over, so the profile need not stay hidden for it. It
-    // stays hidden only if another serious report about the same person is
-    // still waiting: closing one complaint must not undo the protection of
-    // another. The row is held before looking, so a serious report filed at
-    // this moment either is seen here or hides the profile after this.
+    // stays hidden only if another report that hid it at once is still
+    // waiting: closing one complaint must not undo the protection of another.
+    // A waiting report that never hid her does not start hiding her now: a
+    // report made through an answer by a writer who has not been told who
+    // asked would otherwise hide her at the next review of anything about
+    // her, and the writer, if he also knows her by name, would see her go and
+    // learn who asked. The row is held before looking, so a serious report
+    // filed at this moment either is seen here or hides the profile after this.
     await tx.select({ userId: members.userId }).from(members).where(eq(members.userId, subjectId)).for("update");
-    const stillWaiting = await tx
-      .select({ id: reports.id })
-      .from(reports)
-      .where(
-        and(
-          eq(reports.subjectId, subjectId),
-          ne(reports.status, "resolved"),
-          inArray(reports.category, [...AUTO_HIDE_CATEGORIES]),
-        ),
-      )
-      .limit(1);
     await tx
       .update(members)
-      .set({ hiddenPendingReview: stillWaiting.length > 0 })
+      .set({ hiddenPendingReview: await hiddenByAWaitingReport(tx, subjectId) })
       .where(eq(members.userId, subjectId));
 
     return { report, ended, refundedInr };

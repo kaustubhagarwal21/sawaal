@@ -195,7 +195,10 @@ describe("what stops her posting", () => {
     // Keeping it is a decision. So is letting it time out: that answer has gone back to its writer.
     await db.update(answers).set({ decision: "keep", decidedAt: NOW, readAt: NOW }).where(eq(answers.id, answer.id));
     expect(await canPostQuestion(db, ananya.id, NOW)).toEqual({ ok: true });
-    await db.update(answers).set({ decision: null, decidedAt: null, slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+    await db
+      .update(answers)
+      .set({ decision: null, decidedAt: null, createdAt: addDays(NOW, -UNREAD_RETURN_DAYS), slotReturnedAt: NOW })
+      .where(eq(answers.id, answer.id));
     expect(await canPostQuestion(db, ananya.id, NOW)).toEqual({ ok: true });
   });
 
@@ -468,6 +471,7 @@ describe("reading her question", () => {
         decision: null,
         decidedAt: null,
         timedOut: false,
+        takenBack: false,
         tags: [],
         followup: null,
         introduction: null,
@@ -520,7 +524,10 @@ describe("reading her question", () => {
     const sameer = await makeAnswerer(db, { name: "Sameer" });
     const question = await makeQuestion(db, ananya.id);
     const passed = await makeAnswer(db, question.id, rohit.id, { decision: "pass", decidedAt: NOW, readAt: NOW });
-    const timedOut = await makeAnswer(db, question.id, imran.id, { slotReturnedAt: NOW });
+    const timedOut = await makeAnswer(db, question.id, imran.id, {
+      createdAt: addDays(NOW, -UNREAD_RETURN_DAYS),
+      slotReturnedAt: NOW,
+    });
     const blocked = await makeAnswer(db, question.id, sameer.id);
     await db.insert(blocks).values({ blockerId: sameer.id, blockedId: ananya.id, at: NOW });
 
@@ -532,7 +539,7 @@ describe("reading her question", () => {
       expect(byId.get(answer.id)).toMatchObject({ firstName: null, age: null, verified: null, profileOpen: false });
       expect(byId.get(answer.id)!.text).toBe(answer.text);
     }
-    expect(byId.get(timedOut.id)!.timedOut).toBe(true);
+    expect(byId.get(timedOut.id)).toMatchObject({ timedOut: true, takenBack: false });
     expect(JSON.stringify(view)).not.toContain("Rohit");
   });
 });
@@ -544,7 +551,7 @@ describe("her list of questions", () => {
     const sameer = await makeAnswerer(db, { name: "Sameer" });
     const older = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -9), status: "closed" });
     await makeAnswer(db, older.id, rohit.id, { decision: "pass", decidedAt: NOW, readAt: NOW });
-    await makeAnswer(db, older.id, imran.id, { slotReturnedAt: NOW });
+    await makeAnswer(db, older.id, imran.id, { createdAt: addDays(NOW, -UNREAD_RETURN_DAYS - 1), slotReturnedAt: addDays(NOW, -1) });
     const newer = await makeQuestion(db, ananya.id, { openedAt: addDays(NOW, -1) });
     await makeAnswer(db, newer.id, rohit.id);
     await makeAnswer(db, newer.id, imran.id, { decision: "keep", decidedAt: NOW, readAt: NOW });

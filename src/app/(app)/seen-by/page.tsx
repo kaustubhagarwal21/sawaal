@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Suspense } from "react";
 
+import { STOP_SHOWING_EXPLAINED } from "@/components/safety/sentences";
 import { ActionForm } from "@/components/ui/ActionForm";
 import { Blank, Notice, Tick } from "@/components/ui/Marks";
 import { MarginRow, PageTitle, Sheet } from "@/components/ui/Paper";
@@ -91,10 +92,7 @@ function Action({ action, name }: { action: SeenByAction; name: string | null })
     case "stop_showing":
       return (
         <ConfirmInPlace label="Stop showing my profile to this person">
-          <p className="pencil max-w-[32rem]">
-            The person who asked will no longer be able to open your profile or introduce themselves to you, and your
-            answers will not reach them again. They are not told. It cannot be undone.
-          </p>
+          <p className="pencil max-w-[32rem]">{STOP_SHOWING_EXPLAINED}</p>
           <ActionForm action={stopShowingAction.bind(null, action.answerId)}>
             <SubmitButton small pendingLabel="Stopping">
               Stop showing my profile

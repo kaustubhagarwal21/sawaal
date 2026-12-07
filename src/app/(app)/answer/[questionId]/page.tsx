@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 
@@ -108,8 +109,11 @@ function WriteAnswer({ question }: { question: OpenQuestion }) {
           </li>
           <li>
             Answering is free. A yes to an introduction costs Rs {INTRODUCTION_FEE_INR}
-            {FIRST_INTRODUCTION_FREE ? " (your first one is free)" : ""}, refunded if they do not write to you within{" "}
-            {REFUND_IF_SILENT_DAYS} days of your yes.
+            {FIRST_INTRODUCTION_FREE ? " (your first one is free)" : ""}, refunded in the cases listed in{" "}
+            <Link href="/legal/terms" className="link">
+              the terms
+            </Link>
+            , for example if they send nothing within {REFUND_IF_SILENT_DAYS} days of your yes.
           </li>
           <li>You can send one answer to a question, and it cannot be changed after sending.</li>
         </ul>

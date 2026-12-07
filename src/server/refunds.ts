@@ -6,7 +6,7 @@ import type { FeeBasis, IntroductionStatus } from "@/config/options";
 import { REFUND_IF_SILENT_DAYS, REFUND_IF_WITHDRAWN_HOURS } from "@/config/rules";
 import type { Db } from "@/db";
 import { messages, orders } from "@/db/schema";
-import { hoursBetween } from "@/lib/time";
+import { addDays, hoursBetween } from "@/lib/time";
 
 import { notify } from "./notices";
 
@@ -62,7 +62,11 @@ export const REFUND_REASONS = {
   endedWithoutReply: "The introduction ended without a reply after your yes.",
   /** She ended it soon after his yes, whatever was said. */
   endedSoon: `The introduction ended within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
-  /** The conversation is open, but nothing has come from her for the set number of days. */
+  /**
+   * Nothing came from her for the set number of days after his yes. Given
+   * while the conversation is still open, and also when he ended it himself
+   * once those days had run out.
+   */
   silentForDays: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
   /**
    * She deleted her account, or the service removed her. Both take away the
@@ -73,6 +77,15 @@ export const REFUND_REASONS = {
   /** A report he made about the other person in it was upheld. The refund rule is public, so this says no more than the refund does. */
   reportUpheld: "Your report about this introduction was upheld after review.",
 } as const;
+
+/**
+ * The moment from which her silence has earned him his fee back: his yes plus
+ * `REFUND_IF_SILENT_DAYS`. From then on the refund is owed whatever happens
+ * next, provided she has still written nothing since his yes.
+ */
+export function silentRefundDueAt(respondedAt: Date): Date {
+  return addDays(respondedAt, REFUND_IF_SILENT_DAYS);
+}
 
 /** Has the asker written anything since his yes? Her opening line came before it and is not a reply. */
 export async function askerWroteSince(
@@ -125,4 +138,37 @@ export async function refundWhenAskerEnds(
   if (!(await askerWroteSince(db, introduction, introduction.respondedAt))) return REFUND_REASONS.endedWithoutReply;
   if (hoursBetween(introduction.respondedAt, now) <= REFUND_IF_WITHDRAWN_HOURS) return REFUND_REASONS.endedSoon;
   return null;
+}
+
+/**
+ * Whether the fee he paid goes back now that he is ending an open
+ * introduction himself, and the reason he is given. Null when it stays paid.
+ *
+ * Ending it is his own choice, so as a rule nothing goes back. The exception
+ * is a refund he was already owed: once `REFUND_IF_SILENT_DAYS` have passed
+ * since his yes with no word from her, the fee is his again. The job that
+ * pays that refund (`settleRefunds`) runs only now and then, and pressing
+ * Close before it runs must not cost him the money. Before that moment his
+ * own ending earns nothing, as before.
+ *
+ * Pass the introduction as read under a lock, inside the transaction that
+ * ends it, as for `refundWhenAskerEnds`.
+ */
+export async function refundWhenAnswererEnds(
+  db: Db,
+  introduction: {
+    id: string;
+    askerId: string;
+    status: IntroductionStatus;
+    feeBasis: FeeBasis | null;
+    respondedAt: Date | null;
+  },
+  now: Date,
+): Promise<string | null> {
+  if (introduction.status !== "open" || introduction.feeBasis !== "paid" || introduction.respondedAt === null) {
+    return null;
+  }
+  if (now < silentRefundDueAt(introduction.respondedAt)) return null;
+  if (await askerWroteSince(db, introduction, introduction.respondedAt)) return null;
+  return REFUND_REASONS.silentForDays;
 }

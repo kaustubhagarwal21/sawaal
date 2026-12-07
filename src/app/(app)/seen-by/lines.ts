@@ -1,5 +1,7 @@
+import { TAKEN_BACK_SENTENCE } from "@/components/safety/sentences";
+
 import { nameToStart } from "../introductions/stages";
-import { dayLabel, momentLabel } from "../introductions/when";
+import { dayLabel } from "../introductions/when";
 
 /**
  * The words of the Seen-by list.
@@ -26,7 +28,7 @@ export type SeenByInput = {
 };
 
 export type SeenByAction =
-  /** End an unnamed asker's view through my own answer: the server finds who asked. */
+  /** End an unnamed asker's view through my own answer: the server takes that answer back. */
   | { kind: "stop_showing"; answerId: string }
   | { kind: "withdraw"; introductionId: string }
   | { kind: "close"; introductionId: string }
@@ -78,8 +80,12 @@ export function seenByLine(entry: SeenByInput): SeenByLine {
     };
   }
 
+  // The day, never the minute. A record of an open says who opened whose
+  // profile and when, not which question it was for, so the moment she opens
+  // it while reading the answers to another of her questions would line up
+  // with that question's "read" notice and tie the unnamed question to her.
   const hasOpened = entry.lastOpenedAt !== null;
-  const openedOn = entry.lastOpenedAt ? momentLabel(entry.lastOpenedAt) : "";
+  const openedOn = entry.lastOpenedAt ? dayLabel(entry.lastOpenedAt) : "";
   const name = nameToStart(entry.viewerName);
   const opened = hasOpened ? `${name} opened it on ${openedOn}.` : `${name} has not opened it.`;
   const go: SeenByAction[] = entry.introductionId ? [{ kind: "go", introductionId: entry.introductionId }] : [];
@@ -136,7 +142,13 @@ export function whySeenByNobody(roles: { canAsk: boolean; canAnswer: boolean }):
   return lines;
 }
 
-/** The sentence shown after an action on this page has taken someone off the list. */
+/**
+ * The sentence shown after an action on this page has taken someone off the
+ * list. "Stopped" took his answer back, and its sentence speaks of that answer
+ * only: the person who asked may still see his profile through something else
+ * between them, which he may not know of. Nothing on this page blocks anyone
+ * (see `stopShowingAction`), so there is no sentence that says it did.
+ */
 export function afterChange(done: string | undefined): string | null {
   switch (done) {
     case "withdrawn":
@@ -144,7 +156,7 @@ export function afterChange(done: string | undefined): string | null {
     case "closed":
       return "The conversation is closed. They can no longer see your profile.";
     case "stopped":
-      return "Done. The person who asked can no longer see your profile.";
+      return TAKEN_BACK_SENTENCE;
     default:
       return null;
   }

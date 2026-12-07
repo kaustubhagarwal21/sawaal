@@ -21,6 +21,7 @@ import { findCard } from "@/content/question-cards";
 import type { Db } from "@/db";
 import { answers, introductions, members, questionOffers, questions, users } from "@/db/schema";
 import { ageFrom } from "@/lib/age";
+import { wasTakenBack } from "@/lib/answer-return";
 import type { WhoMayAnswer } from "@/lib/eligibility";
 import { fairDraw, readingOrder } from "@/lib/fair-draw";
 import { checkQuestionText } from "@/lib/text-checks";
@@ -32,7 +33,7 @@ import { recordEvent } from "./notices";
 import { admitWaiting } from "./places";
 import { firstNameOf } from "./profiles";
 import { fail, type Result } from "./result";
-import { profileAccess, wentBackUnread } from "./visibility";
+import { outOfHerHands, profileAccess, wentBackUnread } from "./visibility";
 
 /**
  * Asking: the scarce side's half of the product.
@@ -59,8 +60,9 @@ type Counted = { question: QuestionRow; answersCount: number; undecidedCount: nu
 
 /**
  * Her questions, newest first, with their answers counted. An answer is
- * "undecided" while she has not decided on it and it has not timed out and
- * gone back to its writer.
+ * "undecided" while she has not decided on it and it is still in her hands:
+ * it has not timed out and gone back to its writer, and he has not taken it
+ * back.
  */
 async function countedQuestions(db: Db, askerId: string, now: Date): Promise<Counted[]> {
   const mine = await db
@@ -90,7 +92,7 @@ async function countedQuestions(db: Db, askerId: string, now: Date): Promise<Cou
     return {
       question,
       answersCount: forThis.length,
-      undecidedCount: forThis.filter((answer) => answer.decision === null && !wentBackUnread(answer, now)).length,
+      undecidedCount: forThis.filter((answer) => answer.decision === null && !outOfHerHands(answer, now)).length,
       acceptingAnswers: isAcceptingAnswers(question, forThis.length, now),
     };
   });
@@ -322,7 +324,8 @@ export type AnswerForAsker = {
   /**
    * First name, age and the verified tick are part of his profile, so they
    * follow the visibility rule: all three are null once she may no longer see
-   * him (after a pass, a timed-out answer, an ended introduction or a block).
+   * him (after a pass, a timed-out answer, an answer he took back, an ended
+   * introduction or a block).
    */
   firstName: string | null;
   age: number | null;
@@ -338,6 +341,12 @@ export type AnswerForAsker = {
   decidedAt: Date | null;
   /** True when she did not decide in time and the slot went back to its writer. Nothing more can be decided on it. */
   timedOut: boolean;
+  /**
+   * True when its writer took it back ("Stop showing my profile to this
+   * person"): she can still read it, and nothing more can be done with it.
+   * Never true together with `timedOut`.
+   */
+  takenBack: boolean;
   tags: AnswerTag[];
   followup: { text: string; askedAt: Date; reply: string | null; repliedAt: Date | null } | null;
   introduction: { id: string; status: IntroductionStatus } | null;
@@ -430,6 +439,7 @@ export async function getQuestionForAsker(
       decidedAt: row.decidedAt,
       // As soon as its days are up, not only once the job has written it down.
       timedOut: wentBackUnread(row, now),
+      takenBack: wasTakenBack(row),
       tags: row.tags,
       followup:
         row.followupText !== null && row.followupAskedAt !== null

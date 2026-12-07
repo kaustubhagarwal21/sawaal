@@ -68,9 +68,12 @@ function assertNothingPersonal(type: string, meta: Record<string, unknown>): voi
 }
 
 /**
- * Records that something happened, for counting how the product is used.
- * Events are never shown to other members, and their details hold no name,
- * email or person's id (see `EventMeta`).
+ * Writes a line in the event log: what happened and when. Some kinds of line
+ * are read back and decide what the service does; the events table in
+ * src/db/schema.ts lists them with their readers, so look there before you
+ * stop writing a kind of line or delete old ones. No published figure is
+ * counted from them. Events are never shown to other members, and their
+ * details hold no name, email or person's id (see `EventMeta`).
  */
 export async function recordEvent(
   db: Db,

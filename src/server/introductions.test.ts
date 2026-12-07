@@ -11,8 +11,10 @@ import {
   MAX_INTRODUCTIONS_PER_QUESTION,
   NO_RESPONSE_LOCKOUT_DAYS,
   OPENING_LINE_MAX_CHARS,
+  REFUND_IF_SILENT_DAYS,
   REFUND_IF_WITHDRAWN_HOURS,
   RESPONSE_WINDOW_HOURS,
+  UNREAD_RETURN_DAYS,
 } from "@/config/rules";
 import type { Db } from "@/db";
 import * as schema from "@/db/schema";
@@ -21,6 +23,7 @@ import { addDays, addHours } from "@/lib/time";
 
 import { NOW, makeAnswer, makeAnswerer, makeAsker, makeQuestion } from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
+import { inBothWorlds, whatImranSees } from "../../test/two-worlds";
 import { decideAnswer } from "./answers";
 import { addToAvoidList } from "./avoid";
 import { sendMessage } from "./chat";
@@ -37,6 +40,7 @@ import {
   stepBack,
   withdraw,
 } from "./introductions";
+import { settleRefunds } from "./payments";
 import { REFUND_REASONS } from "./refunds";
 import { blockMember } from "./safety";
 
@@ -230,9 +234,28 @@ describe("introducing yourself", () => {
 
   it("refuses an answer that timed out unread", async () => {
     const { db, ananya, answer } = await askedAndAnswered();
-    await db.update(answers).set({ slotReturnedAt: NOW }).where(eq(answers.id, answer.id));
+    await db
+      .update(answers)
+      .set({ createdAt: addDays(NOW, -UNREAD_RETURN_DAYS), slotReturnedAt: NOW })
+      .where(eq(answers.id, answer.id));
 
     expect(await introduce(db, ananya.id, answer.id, "", NOW)).toMatchObject({ error: "timed_out" });
+  });
+
+  it(`refuses an answer left undecided for ${UNREAD_RETURN_DAYS} days before the job has marked it returned`, async () => {
+    const { db, ananya, rohit, answer } = await askedAndAnswered();
+    // Every other path already treats it as gone back unread (wentBackUnread),
+    // and he has been told so; nothing has written slotReturnedAt yet.
+    const goneBack = addDays(answer.createdAt, UNREAD_RETURN_DAYS);
+
+    expect(await introduce(db, ananya.id, answer.id, "", goneBack)).toMatchObject({ ok: false, error: "timed_out" });
+    expect(await db.select().from(introductions)).toEqual([]);
+    const [untouched] = await db.select().from(answers).where(eq(answers.id, answer.id));
+    expect(untouched).toMatchObject({ decision: null, decidedAt: null, readAt: null, slotReturnedAt: null });
+    expect(await noticesTo(db, rohit.id)).toEqual([]);
+
+    // A moment earlier it could still lead to one.
+    expect((await introduce(db, ananya.id, answer.id, "", addHours(goneBack, -1))).ok).toBe(true);
   });
 
   it.each([
@@ -751,6 +774,55 @@ describe("closing a conversation", () => {
     });
   });
 
+  it(`returns his fee when he closes ${REFUND_IF_SILENT_DAYS} days or more after his yes with no word from her since, before any job has run`, async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+    const at = addDays(NOW, REFUND_IF_SILENT_DAYS);
+
+    expect(await closeIntroduction(db, rohit.id, second.id, "", at)).toEqual({ ok: true });
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({ introductionId: second.id, status: "refunded", refundReason: REFUND_REASONS.silentForDays });
+    expect(order.refundedAt?.getTime()).toBe(at.getTime());
+    // The close and the refund were written together.
+    expect(await introductionRow(db, second.id)).toMatchObject({ status: "closed", endedBy: rohit.id });
+  });
+
+  it("keeps his fee when he closes before those days are up, and no later run of the job returns it", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+
+    expect((await closeIntroduction(db, rohit.id, second.id, "", addHours(addDays(NOW, REFUND_IF_SILENT_DAYS), -1))).ok).toBe(
+      true,
+    );
+    expect(await settleRefunds(db, addDays(NOW, 30))).toBe(0);
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
+  it("keeps his fee when he closes after those days but she had written since his yes", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: addDays(NOW, 2) });
+
+    expect((await closeIntroduction(db, rohit.id, second.id, "", addDays(NOW, REFUND_IF_SILENT_DAYS + 1))).ok).toBe(true);
+    expect(await settleRefunds(db, addDays(NOW, 30))).toBe(0);
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+  });
+
+  it("never refunds twice when the job paid it before his close", async () => {
+    const { db, rohit } = await talking();
+    const second = await paidSecondIntroduction(db, rohit.id, { sheWritesAt: null });
+    const jobRan = addDays(NOW, REFUND_IF_SILENT_DAYS);
+    expect(await settleRefunds(db, jobRan)).toBe(1);
+
+    expect((await closeIntroduction(db, rohit.id, second.id, "", addDays(jobRan, 1))).ok).toBe(true);
+    expect(await settleRefunds(db, addDays(jobRan, 2))).toBe(0);
+
+    const [order] = await db.select().from(orders);
+    expect(order.refundedAt?.getTime()).toBe(jobRan.getTime());
+    const refundNotices = (await noticesTo(db, rohit.id)).filter((notice) => notice.subject.includes("refunded"));
+    expect(refundNotices).toHaveLength(1);
+  });
+
   it("is refused to outsiders, before the conversation is open, and with a long reason", async () => {
     const { db, ananya, rohit, introductionId } = await introduced();
     const imran = await makeAnswerer(db);
@@ -845,6 +917,127 @@ describe("saying that you met", () => {
       expect((await myIntroductions(db, rohit.id, addDays(NOW, 2)))[0].mayMarkMet).toBe(false);
     },
   );
+
+  it.each(["blocked", "member_suspended"])(
+    "is not taken for a block or a suspension when the member closing types %s as the reason",
+    async (typed) => {
+      const { db, ananya, rohit, introductionId } = await talking();
+      expect(await closeIntroduction(db, ananya.id, introductionId, typed, NOW)).toEqual({ ok: true });
+      // Kept as she typed it, for the people who run the service.
+      expect((await introductionRow(db, introductionId)).endReason).toBe(typed);
+
+      for (const who of [ananya, rohit]) {
+        expect((await myIntroductions(db, who.id, NOW))[0].mayMarkMet).toBe(true);
+        expect(await markMet(db, who.id, introductionId, NOW)).toEqual({ ok: true });
+      }
+    },
+  );
+
+  it.each(["she blocks him", "he blocks her"] as const)(
+    "stops only the one who blocked, once %s after an ordinary goodbye, and never shows them the other's word",
+    async (who) => {
+      const { db, ananya, rohit, introductionId } = await talking();
+      await closeIntroduction(db, ananya.id, introductionId, "", NOW);
+      const [blocker, blocked] = who === "she blocks him" ? [ananya, rohit] : [rohit, ananya];
+      expect((await blockMember(db, blocker.id, blocked.id, addHours(NOW, 1))).ok).toBe(true);
+      // Nothing was still going, so the block wrote nothing on the introduction itself.
+      expect(await introductionRow(db, introductionId)).toMatchObject({ status: "closed", endedBy: ananya.id, endReason: null });
+      const later = addHours(NOW, 2);
+
+      // The one who made the block knows of it, so refusing them tells them nothing.
+      expect(await markMet(db, blocker.id, introductionId, later)).toMatchObject({ ok: false, error: "not_open" });
+      expect((await myIntroductions(db, blocker.id, later))[0].mayMarkMet).toBe(false);
+      expect((await getIntroductionFor(db, blocker.id, introductionId, later))?.mayMarkMet).toBe(false);
+
+      // The one who was blocked must not learn of it here: the button stays and the word is taken.
+      expect((await myIntroductions(db, blocked.id, later))[0].mayMarkMet).toBe(true);
+      expect(await markMet(db, blocked.id, introductionId, later)).toEqual({ ok: true });
+      expect((await getIntroductionFor(db, blocked.id, introductionId, later))).toMatchObject({
+        metByMe: true,
+        mayMarkMet: true,
+      });
+
+      // But that word never reaches the screen of the one who blocked.
+      expect(await getIntroductionFor(db, blocker.id, introductionId, later)).toMatchObject({
+        metByMe: false,
+        metByOther: false,
+        mayMarkMet: false,
+      });
+      expect((await myIntroductions(db, blocker.id, later))[0].metByOther).toBe(false);
+    },
+  );
+
+  it("still shows the one who blocked a word that they met given before the block", async () => {
+    const { db, ananya, rohit, introductionId } = await talking();
+    expect(await markMet(db, rohit.id, introductionId, addHours(NOW, 1))).toEqual({ ok: true });
+    await closeIntroduction(db, ananya.id, introductionId, "", addHours(NOW, 2));
+    expect((await blockMember(db, ananya.id, rohit.id, addHours(NOW, 3))).ok).toBe(true);
+
+    const later = addHours(NOW, 4);
+    expect(await getIntroductionFor(db, ananya.id, introductionId, later)).toMatchObject({
+      metByOther: true,
+      mayMarkMet: false,
+    });
+    expect(await getIntroductionFor(db, rohit.id, introductionId, later)).toMatchObject({ metByMe: true });
+  });
+
+  /**
+   * Everything one of the two can see of their introduction (the list, the
+   * page, the We met button and what pressing it does), in a world where the
+   * other blocked them after an ordinary goodbye, or did not.
+   */
+  async function whatTheyAreShownOfTheGoodbye(viewerRole: "asker" | "answerer", blockedAfterIt: boolean) {
+    const { db, ananya, rohit, introductionId } = await talking();
+    await closeIntroduction(db, ananya.id, introductionId, "Thank you, but no.", NOW);
+    const [viewer, other] = viewerRole === "asker" ? [ananya, rohit] : [rohit, ananya];
+    if (blockedAfterIt) expect((await blockMember(db, other.id, viewer.id, addHours(NOW, 1))).ok).toBe(true);
+
+    // Ids are made afresh in each world; everything else must match.
+    const sameIds = <T extends { id: string; otherId: string | null }>(line: T) => ({
+      ...line,
+      id: "the introduction",
+      otherId: line.otherId === null ? null : "the other",
+    });
+    const shown = async (at: Date) => {
+      const detail = await getIntroductionFor(db, viewer.id, introductionId, at);
+      return {
+        list: (await myIntroductions(db, viewer.id, at)).map(sameIds),
+        detail: detail && sameIds(detail),
+        notices: (await noticesTo(db, viewer.id)).map((notice) => `${notice.subject}: ${notice.body}`),
+      };
+    };
+    const later = addHours(NOW, 2);
+    const before = await shown(later);
+    const pressed = await markMet(db, viewer.id, introductionId, later);
+    return { before, pressed, after: await shown(addHours(later, 1)) };
+  }
+
+  it.each(["asker", "answerer"] as const)(
+    "shows the %s nothing of a block the other made after an ordinary goodbye",
+    async (viewerRole) => {
+      const unblocked = await whatTheyAreShownOfTheGoodbye(viewerRole, false);
+      expect(unblocked.pressed).toEqual({ ok: true });
+      expect(await whatTheyAreShownOfTheGoodbye(viewerRole, true)).toEqual(unblocked);
+    },
+  );
+
+  it("does not tell him who asked a question he answered when its asker, whom he knows by name, blocks him", async () => {
+    // Meera's introduction to Imran was talked through and closed as an
+    // ordinary goodbye. He has also answered q2 without being told who asked
+    // it. Its asker (Meera in one world, Priya in the other) now blocks him.
+    // His q2 line leaves his Seen-by list in both worlds; nothing else may
+    // differ, the We met button on Meera's conversation included.
+    const [hers, strangers] = await inBothWorlds({ introduction: "closed" }, async (world) => {
+      const askerOfQ2 = world.askerOfQ2 === "meera" ? world.meera : world.priya;
+      expect((await blockMember(world.db, askerOfQ2.id, world.imran.id, NOW)).ok).toBe(true);
+      const later = addHours(NOW, 1);
+      const before = await whatImranSees(world, later);
+      const pressed = await markMet(world.db, world.imran.id, world.introduction.id, later);
+      return { before, pressed, after: await whatImranSees(world, addHours(later, 1)) };
+    });
+    expect(strangers.pressed).toEqual({ ok: true });
+    expect(hers).toEqual(strangers);
+  });
 
   it("is offered while they talk and after an ordinary goodbye, and never before a yes", async () => {
     const { db, ananya, rohit, introductionId } = await introduced();

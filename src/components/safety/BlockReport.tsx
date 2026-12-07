@@ -2,16 +2,14 @@ import { ActionForm } from "@/components/ui/ActionForm";
 import { buttonClass } from "@/components/ui/Button";
 import { SelectField, WritingField } from "@/components/ui/Field";
 import { SubmitButton } from "@/components/ui/SubmitButton";
-import { AUTO_HIDE_CATEGORIES, REPORT_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
+import { REPORT_CATEGORIES, REPORT_CATEGORY_LABELS } from "@/config/options";
 import { REPORT_DETAILS_MAX_CHARS } from "@/config/rules";
 
 import { blockAction, reportAction } from "./actions";
+import { REPORT_FORM_NOTE } from "./sentences";
 import { targetFields, type BlockReportTarget } from "./target";
 
 export type { BlockReportTarget };
-
-/** The report kinds that hide a profile before anyone has looked, in the words of the form below. */
-const HIDES_AT_ONCE = AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY_LABELS[category]}"`).join(" or ");
 
 /**
  * Block and report, beside every person the product shows.
@@ -25,8 +23,21 @@ const HIDES_AT_ONCE = AUTO_HIDE_CATEGORIES.map((category) => `"${REPORT_CATEGORY
  * target, so that a report says which introduction it is about and an upheld
  * one can return a fee paid for it. (For an answer target the server finds
  * the introduction itself.)
+ *
+ * Pass `canBlock={false}` for an answer target whose writer has not been told
+ * who asked (`blockThroughAnswerNamesHer`): there Block would not block the
+ * person but take his answer back, so the menu offers a report alone rather
+ * than call that a block.
  */
-export function BlockReport({ target, introductionId }: { target: BlockReportTarget; introductionId?: string }) {
+export function BlockReport({
+  target,
+  introductionId,
+  canBlock = true,
+}: {
+  target: BlockReportTarget;
+  introductionId?: string;
+  canBlock?: boolean;
+}) {
   const { kind, id } = targetFields(target);
   // Several menus can sit on one page (one per answer), so every field id names its target.
   const key = `${kind}-${id}`;
@@ -40,34 +51,33 @@ export function BlockReport({ target, introductionId }: { target: BlockReportTar
   return (
     <details className="text-[0.9375rem]">
       <summary className={buttonClass("quiet", true, "list-none [&::-webkit-details-marker]:hidden")}>
-        Block or report
+        {canBlock ? "Block or report" : "Report"}
       </summary>
 
       <div className="mt-2 space-y-6 border-l-2 border-rule py-2 pl-4">
-        <section aria-labelledby={`block-${key}`}>
-          <p id={`block-${key}`} className="font-medium">
-            Block
-          </p>
-          <p className="pencil mt-1 max-w-[34rem]">
-            Blocking is immediate and private. Neither of you will see the other here again, and any introduction
-            between you ends at once. They are not told why. It cannot be undone.
-          </p>
-          <ActionForm action={blockAction} className="mt-3">
-            {hidden}
-            <SubmitButton variant="line" small pendingLabel="Blocking">
-              Block this person
-            </SubmitButton>
-          </ActionForm>
-        </section>
+        {canBlock ? (
+          <section aria-labelledby={`block-${key}`}>
+            <p id={`block-${key}`} className="font-medium">
+              Block
+            </p>
+            <p className="pencil mt-1 max-w-[34rem]">
+              Blocking is immediate and private. Neither of you will see the other here again, and any introduction
+              between you ends at once. They are not told why. It cannot be undone.
+            </p>
+            <ActionForm action={blockAction} className="mt-3">
+              {hidden}
+              <SubmitButton variant="line" small pendingLabel="Blocking">
+                Block this person
+              </SubmitButton>
+            </ActionForm>
+          </section>
+        ) : null}
 
         <section aria-labelledby={`report-${key}`}>
           <p id={`report-${key}`} className="font-medium">
             Report
           </p>
-          <p className="pencil mt-1 max-w-[34rem]">
-            A person reads every report, and the person you report is not told who sent it. A report of {HIDES_AT_ONCE}{" "}
-            hides their profile from everyone at once, until it has been reviewed.
-          </p>
+          <p className="pencil mt-1 max-w-[34rem]">{REPORT_FORM_NOTE}</p>
           <ActionForm action={reportAction} className="mt-3 space-y-4">
             {hidden}
             {introductionId !== undefined && target.kind === "member" ? (

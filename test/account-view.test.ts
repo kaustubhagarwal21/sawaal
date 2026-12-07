@@ -4,9 +4,12 @@ import {
   ERASED,
   STAYS,
   addressCount,
+  afterClearing,
   afterGiving,
   afterWithdrawing,
   canGiveConsent,
+  clearingRules,
+  clearingWaits,
   consentApplies,
   consentLines,
   feeRule,
@@ -31,6 +34,7 @@ import {
   UNREAD_RETURN_DAYS,
   WAIVER_YEAR_DAYS,
 } from "@/config/rules";
+import { PRIVACY_DOC } from "@/content/docs/privacy";
 import { CONSENT_ITEMS, requiredItemsFor, type CurrentConsent } from "@/server/consents";
 import type { OrderLine } from "@/server/payments";
 
@@ -135,8 +139,35 @@ describe("the consents a member is shown", () => {
     expect(line.consequence).toContain("Withdrawing it removes your college");
     expect(line.consequence).toContain("can no longer appear on your profile");
     expect(line.consequence).toContain("the tick that keeps you apart from people from your college is cleared");
+    // Recorded like any change of those choices, so the questions already open are judged as before.
+    expect(line.consequence).toContain("questions already open stay as they were");
+    // Which is why a keyed hash of it stays in those records (removeCollege): the line must not say it all goes.
+    expect(line.consequence).toContain(
+      "to judge them as before, only a scrambled form of the college (a hash) stays, in the dated record of each such change",
+    );
     expect(line.consequence).toContain("it cannot be given again afterwards");
     expect(line.consequence).not.toContain("does not remove");
+  });
+
+  it("says on the privacy page what withdrawing the college keeps, as the Account page does", () => {
+    const section = PRIVACY_DOC.sections.find((candidate) => candidate.heading === "Consent, item by item");
+    const text = section?.paragraphs.join(" ") ?? "";
+    expect(text).toContain("Withdrawing the college removes it: it leaves your profile");
+    expect(text).toContain("questions already open stay as they were");
+    expect(text).toContain(
+      "To judge those as before, only a keyed hash of the college (a scrambled form, never its name) stays, in the event log's dated record of each such change.",
+    );
+  });
+
+  it("asks for one more tap before a withdrawal that pauses the profile or cannot be undone, and only then", () => {
+    const lines = consentLines(catalogue(true), ELITMUS);
+    for (const item of requiredItemsFor("elitmus")) expect(lineFor(lines, item).confirmFirst).toBe(true);
+    // A withdrawn college can never be given again.
+    expect(lineFor(lines, "import:college").confirmFirst).toBe(true);
+    expect(lineFor(lines, "email:product_news").confirmFirst).toBe(false);
+    // Giving is never behind the extra tap.
+    const given = consentLines(catalogue(false), ELITMUS);
+    expect(given.every((line) => !line.confirmFirst)).toBe(true);
   });
 
   it("turns product news on and off, and says the member's own notices carry on either way", () => {
@@ -318,6 +349,47 @@ describe("the avoid list", () => {
     expect(addressCount(0)).toBe("0 addresses");
     expect(addressCount(3)).toBe("3 addresses");
   });
+
+  it("says before anything is pressed until when the list cannot be cleared, and why", () => {
+    // Seven days after NOW, in India's time.
+    const until = new Date("2026-11-27T12:00:00Z");
+    const why =
+      "Your list cannot be cleared until Fri 27 Nov, 5:30 pm. Until then it keeps your question from the people you " +
+      "had listed when you posted it, and clearing it would show the question to them.";
+    expect(clearingWaits(until, true)).toBe(`${why} If you close the question first, you can clear the list straight away.`);
+    // A question with all its answers cannot be closed from its page, so closing is not offered.
+    expect(clearingWaits(until, false)).toBe(why);
+    expectHouseStyle(clearingWaits(until, true));
+  });
+
+  it("states the rule for each side before the list is cleared, both to someone who does both", () => {
+    // Closing is offered only while the question is still taking answers (the question page), so the rule says so.
+    const asks = `If the list holds any address when you post a question, it cannot be cleared for ${QUESTION_OPEN_DAYS} days unless you close the question while it is still taking answers`;
+    const answers = "Clearing it stops the questions open at that moment from being shown to you";
+    expect(clearingRules({ canAsk: true, canAnswer: false })).toEqual([expect.stringContaining(asks)]);
+    expect(clearingRules({ canAsk: false, canAnswer: true })).toEqual([expect.stringContaining(answers)]);
+    const both = clearingRules({ canAsk: true, canAnswer: true });
+    expect(both).toEqual([expect.stringContaining(asks), expect.stringContaining(answers)]);
+    both.forEach(expectHouseStyle);
+  });
+
+  it("states the same two rules as the avoid-list section of the privacy page", () => {
+    const section = PRIVACY_DOC.sections.find((candidate) => candidate.heading === "The avoid list");
+    const text = section?.paragraphs.join(" ") ?? "";
+    expect(text).toContain(
+      `holds any address when you post a question, it cannot be cleared for ${QUESTION_OPEN_DAYS} days unless you close the question while it is still taking answers`,
+    );
+    expect(text).toContain("clearing your list stops the questions open at that moment from being shown to you");
+    expect(text).toContain("An address counts for the questions posted after you add it, never for one already open");
+  });
+
+  it("tells someone who answers, after clearing, what happens to the questions open now", () => {
+    expect(afterClearing(false)).toBe("Cleared. Your avoid list is empty.");
+    expect(afterClearing(true)).toBe(
+      "Cleared. Your avoid list is empty. Questions that were already open are no longer shown to you; new ones are, as usual.",
+    );
+    expectHouseStyle(afterClearing(true));
+  });
 });
 
 describe("privacy choices", () => {
@@ -325,9 +397,14 @@ describe("privacy choices", () => {
     expect(privacySaved(false, false)).toBe("Saved. It applies to questions posted from now on.");
   });
 
-  it("says when the college tick has nothing to compare", () => {
-    expect(privacySaved(true, false)).toContain("You did not bring a college across");
+  it("says when the college tick has nothing to compare, in the words of the consent line, true also after a withdrawal", () => {
+    // A member who withdrew the college did bring one across, and none can be added later, so neither "did not" nor "yet".
+    expect(privacySaved(true, false)).toBe(
+      "Saved. It applies to questions posted from now on. No college is held for you, so the college tick has nothing to compare.",
+    );
+    expect(privacySaved(true, false)).not.toMatch(/did not bring|\byet\b/);
     expect(privacySaved(true, true)).toBe("Saved. It applies to questions posted from now on.");
+    expectHouseStyle(privacySaved(true, false));
   });
 });
 

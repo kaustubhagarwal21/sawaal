@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { eq, or } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
+import { STAYS } from "@/app/(app)/account/account-view";
 import { INTRODUCTION_FEE_INR } from "@/config/rules";
+import type { Db } from "@/db";
 import {
   answers,
   avoidList,
@@ -24,13 +26,23 @@ import {
 } from "@/db/schema";
 import { addDays, addHours } from "@/lib/time";
 
-import { NOW, makeAnswer, makeAnswerer, makeAsker, makeIntroduction, makeQuestion } from "../../test/factories";
+import {
+  NOW,
+  makeAccount,
+  makeAnswer,
+  makeAnswerer,
+  makeAsker,
+  makeIntroduction,
+  makeQuestion,
+} from "../../test/factories";
 import { createTestDb } from "../../test/test-db";
-import { deleteMyAccount, exportMyData } from "./account";
+import { KEPT_AFTER_DELETION, REFUND_FOR_A_REPORT_WAITING, deleteMyAccount, exportMyData } from "./account";
 import { listNotices, markNoticesRead, unreadNoticeCount } from "./inbox";
+import { myIntroductions } from "./introductions";
 import { notify } from "./notices";
+import { feeFor } from "./payments";
 import { REFUND_REASONS } from "./refunds";
-import { blockMember, reportMember, subjectRefFor } from "./safety";
+import { blockMember, reportMember, resolveReport, subjectRefFor } from "./safety";
 
 /**
  * Rohit's whole history with the product.
@@ -165,6 +177,42 @@ describe("exporting my data", () => {
     ]);
   });
 
+  it("names the person who introduced herself to him only where his list of introductions does", async () => {
+    const db = await createTestDb();
+    const ananya = await makeAsker(db, { name: "Ananya" });
+    const rohit = await makeAnswerer(db, { name: "Rohit" });
+    const introducedThrough = async (text: string, row: Parameters<typeof makeIntroduction>[3]) => {
+      const question = await makeQuestion(db, ananya.id, { text, openedAt: addDays(NOW, -3) });
+      const answer = await makeAnswer(db, question.id, rohit.id, {
+        createdAt: addDays(NOW, -3),
+        readAt: addDays(NOW, -1),
+        decision: "introduce",
+        decidedAt: addDays(NOW, -1),
+      });
+      await makeIntroduction(db, answer, ananya.id, { createdAt: addDays(NOW, -1), ...row });
+    };
+    // Still waiting for his reply; withdrawn before he replied; withdrawn after his yes.
+    await introducedThrough("Waiting?", { status: "offered" });
+    await introducedThrough("Withdrawn early?", { status: "withdrawn", endedAt: addHours(NOW, -20), endedBy: ananya.id });
+    await introducedThrough("Withdrawn late?", {
+      status: "withdrawn",
+      respondedAt: addHours(NOW, -22),
+      endedAt: addHours(NOW, -20),
+      endedBy: ananya.id,
+    });
+
+    const exported = await exportMyData(db, rohit.id, NOW);
+    const named = Object.fromEntries((exported?.introductions ?? []).map((entry) => [entry.questionText, entry.withFirstName]));
+    expect(named).toEqual({ "Waiting?": "Ananya", "Withdrawn early?": null, "Withdrawn late?": "Ananya" });
+    // His list of introductions agrees.
+    const listed = Object.fromEntries((await myIntroductions(db, rohit.id, NOW)).map((entry) => [entry.questionText, entry.otherFirstName]));
+    expect(listed).toEqual({ "Waiting?": "Ananya", "Withdrawn early?": "", "Withdrawn late?": "Ananya" });
+
+    // She always sees his name: she chose to introduce herself.
+    const hers = await exportMyData(db, ananya.id, NOW);
+    expect(hers?.introductions.map((entry) => entry.withFirstName)).toEqual(["Rohit", "Rohit", "Rohit"]);
+  });
+
   it("gives his orders, the reports he filed and his notices", async () => {
     const { db, rohit } = await rohitsHistory();
     const data = await exportMyData(db, rohit.id, NOW);
@@ -256,6 +304,16 @@ describe("exporting my data", () => {
     const data = await exportMyData(db, rohit.id, NOW);
     expect(data?.reportsFiled[0]).toMatchObject({ status: "resolved", resolvedAt: NOW });
     expect(JSON.stringify(data?.reportsFiled)).not.toContain("suspended");
+  });
+
+  it("says what deleting would leave behind in the Account page's words, the event log included", async () => {
+    const { db, rohit } = await rohitsHistory();
+    const data = await exportMyData(db, rohit.id, NOW);
+
+    const log = STAYS.find((item) => item.what.startsWith("Lines in the event log"));
+    if (!log) throw new Error("The Account page no longer lists the event log.");
+    expect(data?.keptIfYouDeleteThisAccount).toContain(`${log.what} ${log.why}`);
+    expect(data?.keptIfYouDeleteThisAccount).toEqual([...KEPT_AFTER_DELETION]);
   });
 
   it("works for an account that has not started a profile", async () => {
@@ -363,6 +421,114 @@ describe("deleting my account", () => {
     expect(await deleteMyAccount(db, rohit.id, NOW)).toMatchObject({ ok: false, error: "not_found" });
   });
 
+  describe("keeps the fee history of the men she was introduced to, all of each man's yeses together", () => {
+    const WAIVED = addDays(NOW, -250);
+    const PAID = addDays(NOW, -160);
+
+    /**
+     * Neha introduced herself to Kabir on two questions. He used his yearly
+     * waiver on the first and paid for the second. `order` decides which of
+     * the two introductions is stored first, which is the order the database
+     * is most likely to hand them back in.
+     */
+    async function twoYesesToNeha(order: "waiver first" | "paid first") {
+      const db = await createTestDb();
+      const neha = await makeAsker(db, { name: "Neha" });
+      const kabir = await makeAnswerer(db, { name: "Kabir" });
+      const yeses = [
+        { feeBasis: "waiver" as const, respondedAt: WAIVED },
+        { feeBasis: "paid" as const, respondedAt: PAID },
+      ];
+      for (const yes of order === "waiver first" ? yeses : [...yeses].reverse()) {
+        const question = await makeQuestion(db, neha.id, { openedAt: addDays(yes.respondedAt, -2), status: "closed" });
+        const answer = await makeAnswer(db, question.id, kabir.id, {
+          createdAt: addDays(yes.respondedAt, -2),
+          readAt: addDays(yes.respondedAt, -1),
+          decision: "introduce",
+          decidedAt: addDays(yes.respondedAt, -1),
+        });
+        await makeIntroduction(db, answer, neha.id, {
+          status: "closed",
+          createdAt: addDays(yes.respondedAt, -1),
+          respondedAt: yes.respondedAt,
+          feeBasis: yes.feeBasis,
+          endedAt: addDays(yes.respondedAt, 3),
+          endedBy: kabir.id,
+        });
+      }
+      return { db, neha, kabir };
+    }
+
+    async function feeDates(db: Db, userId: string) {
+      const [row] = await db
+        .select({ firstFreeUsedAt: members.firstFreeUsedAt, waiverUsedAt: members.waiverUsedAt })
+        .from(members)
+        .where(eq(members.userId, userId));
+      return { firstFreeUsedAt: row.firstFreeUsedAt?.getTime() ?? null, waiverUsedAt: row.waiverUsedAt?.getTime() ?? null };
+    }
+
+    it.each(["waiver first", "paid first"] as const)(
+      "keeps his waiver used and his first yes dated, whichever introduction comes first (%s)",
+      async (order) => {
+        const { db, neha, kabir } = await twoYesesToNeha(order);
+        expect(await feeFor(db, kabir.id, NOW)).toEqual({ basis: "paid", amountInr: INTRODUCTION_FEE_INR, waiverAvailable: false });
+
+        expect((await deleteMyAccount(db, neha.id, NOW)).ok).toBe(true);
+
+        expect(await feeDates(db, kabir.id)).toEqual({ firstFreeUsedAt: WAIVED.getTime(), waiverUsedAt: WAIVED.getTime() });
+        // Her account and both introductions are gone, and still no second waiver within the year.
+        expect(await db.select().from(introductions)).toHaveLength(0);
+        expect(await feeFor(db, kabir.id, NOW)).toEqual({ basis: "paid", amountInr: INTRODUCTION_FEE_INR, waiverAvailable: false });
+      },
+    );
+
+    it("never moves a stored first-yes date later or a stored waiver date earlier, and never clears either", async () => {
+      const { db, neha, kabir } = await twoYesesToNeha("waiver first");
+      // Dates carried from introductions that went before: an earlier first yes, a later waiver.
+      const earlierFirstYes = addDays(NOW, -300);
+      const laterWaiver = addDays(NOW, -100);
+      await db
+        .update(members)
+        .set({ firstFreeUsedAt: earlierFirstYes, waiverUsedAt: laterWaiver })
+        .where(eq(members.userId, kabir.id));
+
+      await deleteMyAccount(db, neha.id, NOW);
+
+      expect(await feeDates(db, kabir.id)).toEqual({
+        firstFreeUsedAt: earlierFirstYes.getTime(),
+        waiverUsedAt: laterWaiver.getTime(),
+      });
+    });
+
+    it("writes each man's own history, and leaves a man with no waiver among her yeses as he was", async () => {
+      const { db, neha, kabir } = await twoYesesToNeha("paid first");
+      const rohit = await makeAnswerer(db, { name: "Rohit" });
+      const storedWaiver = addDays(NOW, -30);
+      await db.update(members).set({ waiverUsedAt: storedWaiver }).where(eq(members.userId, rohit.id));
+      const question = await makeQuestion(db, neha.id, { openedAt: addDays(NOW, -5) });
+      const answer = await makeAnswer(db, question.id, rohit.id, {
+        createdAt: addDays(NOW, -5),
+        readAt: addDays(NOW, -4),
+        decision: "introduce",
+        decidedAt: addDays(NOW, -4),
+      });
+      await makeIntroduction(db, answer, neha.id, {
+        status: "open",
+        createdAt: addDays(NOW, -4),
+        respondedAt: addDays(NOW, -3),
+        feeBasis: "first_free",
+      });
+
+      await deleteMyAccount(db, neha.id, NOW);
+
+      expect(await feeDates(db, kabir.id)).toEqual({ firstFreeUsedAt: WAIVED.getTime(), waiverUsedAt: WAIVED.getTime() });
+      expect(await feeDates(db, rohit.id)).toEqual({
+        firstFreeUsedAt: addDays(NOW, -3).getTime(),
+        waiverUsedAt: storedWaiver.getTime(),
+      });
+    });
+  });
+
   it("refuses a shared demo persona, says why, and leaves it exactly as it was", async () => {
     const { db, rohit } = await rohitsHistory();
     await db.update(users).set({ isDemo: true }).where(eq(users.id, rohit.id));
@@ -376,6 +542,143 @@ describe("deleting my account", () => {
     );
     expect(await exportMyData(db, rohit.id, NOW)).toEqual(before);
     expect(await db.select().from(events).where(eq(events.type, "account_deleted"))).toHaveLength(0);
+  });
+});
+
+describe("deleting an account while a report about it waits for review", () => {
+  /**
+   * Neha introduced herself to Kabir, he paid, and she wrote to him after his
+   * yes, so no ending of hers would return his fee. He reported her in it.
+   * `status` is where the introduction stands when she deletes her account.
+   */
+  async function kabirReportedNeha(status: "open" | "closed", feeBasis: "paid" | "first_free" = "paid") {
+    const db = await createTestDb();
+    const neha = await makeAsker(db, { name: "Neha" });
+    const kabir = await makeAnswerer(db, { name: "Kabir" });
+    const founder = await makeAccount(db, { role: "founder" });
+    const question = await makeQuestion(db, neha.id, { openedAt: addDays(NOW, -10) });
+    const answer = await makeAnswer(db, question.id, kabir.id, {
+      createdAt: addDays(NOW, -10),
+      readAt: addDays(NOW, -9),
+      decision: "introduce",
+      decidedAt: addDays(NOW, -9),
+    });
+    const introduction = await makeIntroduction(db, answer, neha.id, {
+      status,
+      createdAt: addDays(NOW, -9),
+      respondedAt: addDays(NOW, -8),
+      feeBasis,
+      ...(status === "closed" ? { endedAt: addDays(NOW, -2), endedBy: kabir.id, endReason: "We did not get on." } : {}),
+    });
+    if (feeBasis === "paid") {
+      await db.insert(orders).values({
+        userId: kabir.id,
+        introductionId: introduction.id,
+        amountInr: INTRODUCTION_FEE_INR,
+        createdAt: addDays(NOW, -8),
+      });
+    }
+    await db.insert(messages).values({ introductionId: introduction.id, senderId: neha.id, body: "Hello.", createdAt: addDays(NOW, -7) });
+    const filed = await reportMember(
+      db,
+      kabir.id,
+      { subjectId: neha.id, introductionId: introduction.id, category: "asked_for_money", details: "She asked me for money." },
+      addDays(NOW, -1),
+    );
+    if (!filed.ok) throw new Error("the report should have been accepted");
+    return { db, neha, kabir, founder, reportId: filed.reportId };
+  }
+
+  async function refundNotices(db: Db, userId: string) {
+    const told = await db.select().from(outbox).where(eq(outbox.toUserId, userId));
+    return told.filter((notice) => notice.subject === `Rs ${INTRODUCTION_FEE_INR} refunded`);
+  }
+
+  it("returns his fee in the deletion itself, and the review that follows returns nothing more", async () => {
+    const { db, neha, kabir, founder, reportId } = await kabirReportedNeha("closed");
+
+    expect(await deleteMyAccount(db, neha.id, NOW)).toEqual({ ok: true, deleted: true });
+
+    const [order] = await db.select().from(orders);
+    expect(order).toMatchObject({
+      userId: kabir.id,
+      introductionId: null, // the introduction went with her account
+      status: "refunded",
+      refundedAt: NOW,
+      refundReason: REFUND_FOR_A_REPORT_WAITING,
+    });
+    const told = await refundNotices(db, kabir.id);
+    expect(told).toHaveLength(1);
+    // The words say why the money came back, and nothing about her account.
+    expect(JSON.stringify(told).toLowerCase()).not.toMatch(/deleted|left the service|account/);
+
+    // The report is still there to be reviewed, and upholding it now finds nothing left to return.
+    const reviewed = await resolveReport(db, founder.id, reportId, "warned", addHours(NOW, 1));
+    expect(reviewed).toEqual({ ok: true, reportId, action: "warned", refundedInr: 0 });
+    expect(await refundNotices(db, kabir.id)).toHaveLength(1);
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "refunded", refundedAt: NOW });
+  });
+
+  it("never returns a fee twice: a conversation still going is refunded once, as any ending by her deletion is", async () => {
+    const { db, neha, kabir } = await kabirReportedNeha("open");
+
+    await deleteMyAccount(db, neha.id, NOW);
+
+    expect((await db.select().from(orders))[0]).toMatchObject({ status: "refunded", refundReason: REFUND_REASONS.endedEarly });
+    expect(await refundNotices(db, kabir.id)).toHaveLength(1);
+  });
+
+  it("returns nothing when the report was decided before she left, or when he paid nothing", async () => {
+    const decided = await kabirReportedNeha("closed");
+    await resolveReport(decided.db, decided.founder.id, decided.reportId, "dismissed", addHours(NOW, -1));
+    await deleteMyAccount(decided.db, decided.neha.id, NOW);
+    expect((await decided.db.select().from(orders))[0]).toMatchObject({ status: "paid", refundedAt: null });
+    expect(await refundNotices(decided.db, decided.kabir.id)).toHaveLength(0);
+
+    const free = await kabirReportedNeha("closed", "first_free");
+    await deleteMyAccount(free.db, free.neha.id, NOW);
+    expect(await free.db.select().from(orders)).toHaveLength(0);
+    expect(await refundNotices(free.db, free.kabir.id)).toHaveLength(0);
+  });
+
+  it("returns nothing to a reporter who introduced himself, because the person he reported is the one who paid", async () => {
+    const db = await createTestDb();
+    // In a balanced city both can ask and answer. Rohit asked, Ananya answered, Rohit introduced himself, she paid.
+    const rohit = await makeAnswerer(db, { name: "Rohit", canAsk: true });
+    const ananya = await makeAsker(db, { name: "Ananya", canAnswer: true, admittedAt: NOW });
+    const question = await makeQuestion(db, rohit.id, { openedAt: addDays(NOW, -10) });
+    const answer = await makeAnswer(db, question.id, ananya.id, {
+      createdAt: addDays(NOW, -10),
+      readAt: addDays(NOW, -9),
+      decision: "introduce",
+      decidedAt: addDays(NOW, -9),
+    });
+    const introduction = await makeIntroduction(db, answer, rohit.id, {
+      status: "closed",
+      createdAt: addDays(NOW, -9),
+      respondedAt: addDays(NOW, -8),
+      feeBasis: "paid",
+      endedAt: addDays(NOW, -2),
+      endedBy: rohit.id,
+    });
+    await db.insert(orders).values({
+      userId: ananya.id,
+      introductionId: introduction.id,
+      amountInr: INTRODUCTION_FEE_INR,
+      createdAt: addDays(NOW, -8),
+    });
+    const filed = await reportMember(
+      db,
+      rohit.id,
+      { subjectId: ananya.id, introductionId: introduction.id, category: "harassment", details: "Kept writing after I closed it." },
+      addDays(NOW, -1),
+    );
+    expect(filed.ok).toBe(true);
+
+    await deleteMyAccount(db, ananya.id, NOW);
+
+    expect((await db.select().from(orders))[0]).toMatchObject({ userId: null, status: "paid", refundedAt: null });
+    expect(await refundNotices(db, rohit.id)).toHaveLength(0);
   });
 });
 

@@ -32,6 +32,20 @@
  * src/lib/eligibility.ts and in the server modules (questions, answers,
  * introductions, payments); they are restated here instead of imported,
  * because the server's versions read the database.
+ *
+ * Refunds are where the simulation is simpler than the server, in two ways:
+ *   1. When she withdraws more than REFUND_IF_WITHDRAWN_HOURS after his yes
+ *      without having written since it, the server refunds his fee at that
+ *      moment. The simulation refunds it later, at its own check
+ *      REFUND_IF_SILENT_DAYS after his yes, in the words the server uses for
+ *      an ending without a reply.
+ *   2. Closing a conversation never refunds here, though the server refunds
+ *      her close within REFUND_IF_WITHDRAWN_HOURS of his yes even after she
+ *      has written. No fee is missed with the numbers as they are: a
+ *      background conversation is closed, by either of them, only after she
+ *      has written and no sooner than CLOSE_AFTER_DAYS after his yes.
+ * The simulation has no blocks, deleted accounts, suspensions or reports, so
+ * the refunds those bring are never made here.
  */
 
 import type { AnswerTag, Decision, FeeBasis } from "@/config/options";
@@ -345,9 +359,21 @@ const HER_LINES = {
   ],
 };
 
-/** The server's own words when it refunds a fee, so a background refund reads like a real one. */
-const SILENCE_REFUND_REASON = `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`;
-const WITHDRAWAL_REFUND_REASON = `The introduction was withdrawn within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`;
+/**
+ * The server's own words when it refunds a fee (REFUND_REASONS in
+ * src/server/refunds.ts), restated exactly so that a background refund reads
+ * like a real one; src/demo/world.test.ts checks that they still match. Like
+ * the server's, they say why the money came back and never how the
+ * introduction ended. Only the three the simulation can need are here.
+ */
+const REFUND_REASONS = {
+  /** She ended it without writing a word after his yes. */
+  endedWithoutReply: "The introduction ended without a reply after your yes.",
+  /** She ended it soon after his yes, having written. */
+  endedSoon: `The introduction ended within ${REFUND_IF_WITHDRAWN_HOURS} hours of your yes.`,
+  /** The conversation is still open, and nothing has come from her for the set number of days. */
+  silentForDays: `No reply came within ${REFUND_IF_SILENT_DAYS} days of your yes.`,
+} as const;
 
 // ======================================================================
 // What goes in and what comes out
@@ -1240,7 +1266,14 @@ function sendMessage(city: City, introduction: Introduction, from: Side, body: s
   if (from === "asker") introduction.sheHasReplied = true;
 }
 
-/** She withdraws from a conversation. As withdraw() does, a fee he paid less than a day before goes back. */
+/**
+ * She withdraws from a conversation. Within REFUND_IF_WITHDRAWN_HOURS of his
+ * yes, a fee he paid goes back at once, as withdraw() returns it and in the
+ * words it uses: an ending without a reply if she has not written since his
+ * yes, otherwise an ending soon after it. Later than that, a fee goes back
+ * only if she never wrote, and only at the check in refundIfSilent (the first
+ * simplification in the header).
+ */
 function withdrawConversation(city: City, introduction: Introduction): void {
   const { row, order, respondedAt } = introduction;
   if (row.status !== "open") return;
@@ -1248,7 +1281,9 @@ function withdrawConversation(city: City, introduction: Introduction): void {
   row.endedAt = dateOf(city.now);
   row.endedBy = introduction.asker.member.id;
   if (order !== null && order.status === "paid" && respondedAt !== null) {
-    if (city.now - respondedAt <= REFUND_IF_WITHDRAWN_HOURS * HOUR) refund(city, order, WITHDRAWAL_REFUND_REASON);
+    if (city.now - respondedAt <= REFUND_IF_WITHDRAWN_HOURS * HOUR) {
+      refund(city, order, introduction.sheHasReplied ? REFUND_REASONS.endedSoon : REFUND_REASONS.endedWithoutReply);
+    }
   }
 }
 
@@ -1264,7 +1299,12 @@ function closeConversation(city: City, introduction: Introduction, by: Side): vo
  * As settleRefunds does: he paid to be answered and she never wrote after his
  * yes, so the fee goes back. That holds while the conversation is still open,
  * and equally once she has ended it herself (withdrawn or closed), whenever
- * she did: ending it is not a reply. If he closed it, nothing goes back.
+ * she did: ending it is not a reply. The words are the ones settleRefunds
+ * uses for each: the silence for an open conversation, an ending without a
+ * reply for one she ended. The server would have refunded her ending at the
+ * moment she ended it; refunding it here, at this check, is the first
+ * simplification in the header. If he closed it before this check, nothing
+ * goes back, as on the server.
  */
 function refundIfSilent(city: City, introduction: Introduction): void {
   const { row, order } = introduction;
@@ -1272,7 +1312,7 @@ function refundIfSilent(city: City, introduction: Introduction): void {
   const endedByHer =
     (row.status === "withdrawn" || row.status === "closed") && row.endedBy === introduction.asker.member.id;
   if (row.status !== "open" && !endedByHer) return;
-  refund(city, order, SILENCE_REFUND_REASON);
+  refund(city, order, row.status === "open" ? REFUND_REASONS.silentForDays : REFUND_REASONS.endedWithoutReply);
 }
 
 function refund(city: City, order: OrderRow, reason: string): void {

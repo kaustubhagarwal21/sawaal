@@ -80,14 +80,18 @@ test("a keep changed to a pass leaves his Seen-by date as it was, and he can sto
   await expect(who).toHaveText(shownAfterHerKeep);
   await screen(page, "his-side-02-seen-by-after-her-pass");
 
-  // "Stop showing my profile to this person": the server finds who asked from his answer, and her line goes.
+  // "Stop showing my profile to this person": the server takes his answer back, and her line goes.
   const heading = page.getByRole("heading", { level: 2 });
   const before = Number(/\d+/.exec(await heading.innerText())?.[0]);
   await line.locator("summary", { hasText: "Stop showing my profile to this person" }).click();
   await screen(page, "his-side-03-stop-showing");
   await line.getByRole("button", { name: "Stop showing my profile", exact: true }).click();
   await page.waitForURL(/\/seen-by\?done=stopped$/);
-  await expect(page.getByText("Done. The person who asked can no longer see your profile.")).toBeVisible();
+  await expect(
+    page.getByText(
+      "Done. Your answer no longer shows your profile to the person who asked, and they can no longer introduce themselves to you through it.",
+    ),
+  ).toBeVisible();
   await expect(line).toHaveCount(0);
   await expect(heading).toHaveText(new RegExp(`Seen by\\s*${before - 1}\\s*(person|people)`));
   await screen(page, "his-side-04-stopped");
