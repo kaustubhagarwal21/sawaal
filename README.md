@@ -18,6 +18,8 @@ Roles follow each city's ratio, not gender: in a city where women outnumbered me
 
 ## Try it
 
+**Live:** https://sawaal.vercel.app
+
 Live or run locally, the app is one shared demonstration: an invented city, and one clock for everyone using it at the same time. It is laid out for a phone first.
 
 Each demo account signs in with one tap on `/login`, and the front page has doors for Ananya, Rohit and the founder. To type one in instead, use its address and the shared password **`sawaal-demo`**. Every address is `<name>@demo.sawaal.example`, a reserved domain that can never receive mail.
@@ -91,7 +93,7 @@ Nearly every number behind the product's rules lives in `src/config/rules.ts`, m
 
 ## How it is built
 
-**Stack.** Next.js 16 (App Router, Server Actions, Cache Components), React 19 and TypeScript in strict mode; Tailwind CSS 4; Drizzle ORM over Postgres; PGlite, a Postgres compiled to WebAssembly that runs inside Node, for local development and tests; `pg` for hosted Postgres; drizzle-kit for migrations; zod for form input; bcryptjs for password hashes; Vitest and Playwright for tests; the Castoro and Anek Latin fonts through `next/font`. The project was started from `create-next-app`. It can be added to a phone's home screen (a web app manifest, and a service worker that only shows an offline page). It is built to be hosted on Vercel, with Postgres on Neon.
+**Stack.** Next.js 16 (App Router, Server Actions, Cache Components), React 19 and TypeScript in strict mode; Tailwind CSS 4; Drizzle ORM over Postgres; PGlite, a Postgres compiled to WebAssembly that runs inside Node, for local development and tests; `pg` for hosted Postgres; drizzle-kit for migrations; zod for form input; bcryptjs for password hashes; Vitest and Playwright for tests; the Castoro and Anek Latin fonts through `next/font`. The project was started from `create-next-app`. It can be added to a phone's home screen (a web app manifest, and a service worker that only shows an offline page). It is hosted on Vercel, with Postgres on Neon, both in Singapore.
 
 **Where the rules live.**
 
